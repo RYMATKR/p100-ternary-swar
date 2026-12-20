@@ -1,0 +1,42 @@
+[package]
+name = "p100-ternary-swar"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+readme = "README.md"
+repository = "https://github.com/RYMATKR/p100-ternary-swar"
+description = "Zero-RAM-offload Rust + CUDA ternary (1.58-bit) LLM inference engine and OpenAI-compatible API server for NVIDIA Tesla P100 (sm_60) supporting Bonsai 2.5 27B and Muse Glimmer 1.5 30B + DFlash-2"
+keywords = ["llm", "cuda", "ternary", "inference", "p100"]
+categories = ["science", "command-line-utilities", "web-programming::http-server"]
+
+[features]
+default = ["cuda"]
+cuda = []
+
+[dependencies]
+rayon = "1.10"
+memmap2 = "0.9"
+half = "2.4"
+rand = "0.8"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[[bin]]
+name = "bench_gemv"
+path = "src/bin/bench_gemv.rs"
+required-features = ["cuda"]
+
+[[bin]]
+name = "bench_bonsai27b"
+path = "src/bin/bench_bonsai27b.rs"
+required-features = ["cuda"]
+
+[[bin]]
+name = "bonsai_cli"
+path = "src/bin/bonsai_cli.rs"
+required-features = ["cuda"]
+
+[[bin]]
+name = "ternary-swar-server"
+path = "src/bin/ternary_swar_server.rs"
+required-features = ["cuda"]

@@ -1,0 +1,26 @@
+# Build artifacts
+/target/
+
+# Private drafts / local dev sync scripts (excluded from public repo)
+/docs/
+scripts/sync_and_run_p100.ps1
+
+# Model weights, datasets, and large binary artifacts
+*.gguf
+*.mgcache
+*.bin
+*.pt
+*.pth
+*.safetensors
+*.tar
+*.tar.gz
+
+# Python environments & caches
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# OS / editor noise
+.DS_Store
+Thumbs.db

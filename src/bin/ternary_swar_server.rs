@@ -1,0 +1,850 @@
+use p100_ternary_swar::ffi::get_device_info;
+use p100_ternary_swar::gguf::GgufFile;
+use p100_ternary_swar::model::Qwen35Engine;
+use p100_ternary_swar::muse_glimmer::MuseGlimmerEngine;
+use p100_ternary_swar::openai_api::{
+    serve_listener, ApiServerConfig, BackendGenStats, ChatTemplateKind, GenerationRequest,
+    InferenceBackend, SharedApiApp, ThinkMode, Utf8StreamBuf,
+};
+use p100_ternary_swar::sampling::SamplerRng;
+use p100_ternary_swar::tokenizer::BpeTokenizer;
+use std::env;
+use std::net::TcpListener;
+use std::sync::Arc;
+use std::time::Instant;
+
+struct CliOptions {
+    model_path: String,
+    model_name_explicit: bool,
+    host: String,
+    port: u16,
+    eagle_path: Option<String>,
+    dflash_draft: Option<String>,
+    dflash_block: usize,
+    dflash_verify: usize,
+    use_graph: bool,
+    attn_q8: bool,
+    api_cfg: ApiServerConfig,
+}
+
+// ---------------------------------------------------------------------------
+// 3段階 Adaptive Prompt Lookup (bonsai_cli と同一)
+// ---------------------------------------------------------------------------
+
+fn lookup_draft(hist: &[u32], max_draft: usize) -> Vec<u32> {
+    let len = hist.len();
+    if len < 4 || max_draft == 0 {
+        return Vec::new();
+    }
+    for &(n, cap) in &[(4usize, 3usize), (3usize, 1usize)] {
+        if len <= n + 1 {
+            continue;
+        }
+        let pat = &hist[len - n..len];
+        let mut i = len - n - 1;
+        loop {
+            if &hist[i..i + n] == pat {
+                let avail = (len - (i + n)).min(max_draft).min(cap);
+                if avail > 0 {
+                    return hist[i + n..i + n + avail].to_vec();
+                }
+            }
+            if i == 0 {
+                break;
+            }
+            i -= 1;
+        }
+    }
+    Vec::new()
+}
+
+// ---------------------------------------------------------------------------
+// Tesla P100 実機バックエンド（Qwen35Engine + Prefix KV/GDN キャッシュ + サンプリング）
+// ---------------------------------------------------------------------------
+
+struct Qwen35Backend {
+    engine: Qwen35Engine,
+    tokenizer: BpeTokenizer,
+    cfg: ApiServerConfig,
+    /// 現在 GPU の 48層 GDN 状態 + 16層 KV キャッシュに厳密に格納されているトークン列
+    cached_tokens: Vec<u32>,
+    /// `cached_tokens` 末尾からモデルが既に予測済みの次トークン（greedy 時）
+    last_next_tok: Option<u32>,
+    /// temperature > 0 サンプリング用の再利用可能ホスト logits バッファ
+    logits_buf: Vec<f32>,
+}
+
+impl Qwen35Backend {
+    fn sample_if_needed(
+        &mut self,
+        greedy_tok: u32,
+        req: &GenerationRequest,
+        rng: &mut SamplerRng,
+    ) -> Result<u32, String> {
+        if req.sampling.is_greedy() {
+            Ok(greedy_tok)
+        } else {
+            self.engine.copy_last_logits(&mut self.logits_buf)?;
+            Ok(rng.sample(&self.logits_buf, &req.sampling))
+        }
+    }
+}
+
+fn emit_token_piece(
+    tokenizer: &BpeTokenizer,
+    tid: u32,
+    utf8_buf: &mut Utf8StreamBuf,
+    on_piece: &mut dyn FnMut(&str) -> bool,
+    stop_requested: &mut bool,
+) -> bool {
+    let bytes = tokenizer.decode_token_bytes(tid);
+    let piece = utf8_buf.push_bytes(&bytes);
+    if piece.is_empty() {
+        return false;
+    }
+    if !on_piece(&piece) {
+        *stop_requested = true;
+        return true;
+    }
+    false
+}
+
+impl InferenceBackend for Qwen35Backend {
+    fn encode(&self, text: &str) -> Vec<u32> {
+        self.tokenizer.encode(text)
+    }
+
+    fn cached_tokens_len(&self) -> usize {
+        self.cached_tokens.len()
+    }
+
+    fn generate(
+        &mut self,
+        req: &GenerationRequest,
+        on_piece: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<BackendGenStats, String> {
+        let prompt_tokens = &req.prompt_tokens;
+        let max_ctx = self.cfg.max_ctx;
+        if prompt_tokens.is_empty() {
+            return Err("prompt produced 0 tokens".to_string());
+        }
+        if prompt_tokens.len() >= max_ctx {
+            return Err(format!(
+                "prompt length {} exceeds max_ctx {}",
+                prompt_tokens.len(),
+                max_ctx
+            ));
+        }
+
+        let is_greedy = req.sampling.is_greedy();
+        let mut rng = SamplerRng::new(req.sampling.seed);
+
+        // 1. マルチターン Prefix KV + 48層 GDN キャッシュ再利用判定
+        let t_prefill = Instant::now();
+        let cached_prefix_len: usize;
+        let mut next_tok: u32;
+
+        if !self.cached_tokens.is_empty()
+            && prompt_tokens.len() > self.cached_tokens.len()
+            && prompt_tokens.starts_with(&self.cached_tokens)
+        {
+            let start = self.cached_tokens.len();
+            let diff = &prompt_tokens[start..];
+            cached_prefix_len = start;
+            let greedy = self.engine.forward_prefill(diff, start)?;
+            self.cached_tokens.extend_from_slice(diff);
+            self.last_next_tok = Some(greedy);
+            next_tok = self.sample_if_needed(greedy, req, &mut rng)?;
+        } else if is_greedy
+            && !self.cached_tokens.is_empty()
+            && prompt_tokens.as_slice() == self.cached_tokens.as_slice()
+            && self.last_next_tok.is_some()
+        {
+            cached_prefix_len = prompt_tokens.len();
+            next_tok = self.last_next_tok.unwrap();
+        } else {
+            cached_prefix_len = 0;
+            self.engine.reset_ssm_state()?;
+            self.cached_tokens.clear();
+            self.last_next_tok = None;
+            let greedy = self.engine.forward_prefill(prompt_tokens, 0)?;
+            self.cached_tokens.extend_from_slice(prompt_tokens);
+            self.last_next_tok = Some(greedy);
+            next_tok = self.sample_if_needed(greedy, req, &mut rng)?;
+        }
+        let prefill_s = t_prefill.elapsed().as_secs_f64();
+
+        // 2. Decode ループ
+        //    - greedy (temperature == 0): 既存最速の Batch=1 CUDA Graph / Prompt Lookup / Confidence-Gated EAGLE
+        //    - sampled (temperature > 0): Batch=1 CUDA Graph + ホスト FP32 temperature/top_p サンプリング
+        let t_decode = Instant::now();
+        let mut pos = prompt_tokens.len();
+        let mut generated = 0usize;
+        let mut utf8_buf = Utf8StreamBuf::new();
+        let mut finish_reason = "length".to_string();
+        let mut timed_out = false;
+        let mut stop_requested = false;
+
+        let eos_id = self.tokenizer.eos_id;
+        let im_end_id = self.tokenizer.token_to_id.get("<|im_end|>").copied();
+        let eot_id = self.tokenizer.token_to_id.get("<|endoftext|>").copied();
+        let is_stop_tok =
+            |tid: u32| -> bool { tid == eos_id || im_end_id == Some(tid) || eot_id == Some(tid) };
+
+        let use_spec = is_greedy && self.cfg.speculative && self.cfg.planes == 3;
+        let use_eagle = is_greedy && self.cfg.eagle_enabled;
+        let eagle_thresh = self.cfg.eagle_thresh;
+
+        let mut history: Vec<u32> = prompt_tokens.to_vec();
+        let mut eagle_pos = 0usize;
+
+        if use_spec {
+            while generated < req.max_tokens && pos < max_ctx {
+                if let Some(dl) = req.deadline {
+                    if Instant::now() >= dl {
+                        timed_out = true;
+                        finish_reason = "length".to_string();
+                        break;
+                    }
+                }
+                if is_stop_tok(next_tok) {
+                    finish_reason = "stop".to_string();
+                    break;
+                }
+                let should_stop = emit_token_piece(
+                    &self.tokenizer,
+                    next_tok,
+                    &mut utf8_buf,
+                    &mut *on_piece,
+                    &mut stop_requested,
+                );
+                history.push(next_tok);
+                generated += 1;
+                if should_stop || generated >= req.max_tokens || pos >= max_ctx {
+                    break;
+                }
+
+                let rem = (req.max_tokens - generated).min(max_ctx - pos - 1);
+                let max_draft = rem.min(3);
+                let mut draft = lookup_draft(&history, max_draft);
+                if draft.is_empty() && use_eagle && max_draft >= 1 {
+                    draft = self
+                        .engine
+                        .eagle_draft_tokens(next_tok, eagle_pos, max_draft, eagle_thresh)?;
+                }
+
+                if draft.is_empty() {
+                    let fed_tok = next_tok;
+                    next_tok = self.engine.forward_token(fed_tok, pos)?;
+                    self.cached_tokens.push(fed_tok);
+                    self.last_next_tok = Some(next_tok);
+                    pos += 1;
+                } else {
+                    let mut verify_toks = Vec::with_capacity(1 + draft.len());
+                    verify_toks.push(next_tok);
+                    verify_toks.extend_from_slice(&draft);
+                    let b = verify_toks.len();
+
+                    let preds = self.engine.forward_verify_batch(&verify_toks, pos)?;
+                    let mut matched = 0usize;
+                    while matched < draft.len() && preds[matched] == draft[matched] {
+                        matched += 1;
+                    }
+                    let n_accept = matched + 1;
+                    if n_accept < b {
+                        self.engine.rollback_gdn_and_commit(n_accept)?;
+                    }
+                    if use_eagle {
+                        self.engine.eagle_sync_accepted_hidden(n_accept)?;
+                        eagle_pos += n_accept;
+                    }
+                    self.cached_tokens.extend_from_slice(&verify_toks[..n_accept]);
+                    self.last_next_tok = Some(preds[matched]);
+                    pos += n_accept;
+
+                    let mut hit_stop = false;
+                    for &acc_tok in &draft[..matched] {
+                        if is_stop_tok(acc_tok) {
+                            finish_reason = "stop".to_string();
+                            hit_stop = true;
+                            break;
+                        }
+                        let stop_now = emit_token_piece(
+                            &self.tokenizer,
+                            acc_tok,
+                            &mut utf8_buf,
+                            &mut *on_piece,
+                            &mut stop_requested,
+                        );
+                        history.push(acc_tok);
+                        generated += 1;
+                        if stop_now || generated >= req.max_tokens {
+                            hit_stop = true;
+                            break;
+                        }
+                    }
+                    next_tok = preds[matched];
+                    if hit_stop {
+                        break;
+                    }
+                }
+            }
+        } else {
+            while generated < req.max_tokens && pos < max_ctx {
+                if let Some(dl) = req.deadline {
+                    if Instant::now() >= dl {
+                        timed_out = true;
+                        finish_reason = "length".to_string();
+                        break;
+                    }
+                }
+                if is_stop_tok(next_tok) {
+                    finish_reason = "stop".to_string();
+                    break;
+                }
+                let should_stop = emit_token_piece(
+                    &self.tokenizer,
+                    next_tok,
+                    &mut utf8_buf,
+                    &mut *on_piece,
+                    &mut stop_requested,
+                );
+                generated += 1;
+                if should_stop || generated >= req.max_tokens || pos >= max_ctx {
+                    break;
+                }
+                let fed_tok = next_tok;
+                let greedy = self.engine.forward_token(fed_tok, pos)?;
+                self.cached_tokens.push(fed_tok);
+                self.last_next_tok = Some(greedy);
+                next_tok = self.sample_if_needed(greedy, req, &mut rng)?;
+                pos += 1;
+            }
+        }
+
+        if !stop_requested {
+            let tail = utf8_buf.flush_remaining();
+            if !tail.is_empty() {
+                let _ = on_piece(&tail);
+            }
+        }
+
+        let decode_s = t_decode.elapsed().as_secs_f64();
+        Ok(BackendGenStats {
+            prompt_tokens: prompt_tokens.len(),
+            completion_tokens: generated,
+            finish_reason,
+            prefill_s,
+            decode_s,
+            cached_prefix_len,
+            timed_out,
+        })
+    }
+}
+
+struct MuseGlimmerBackend {
+    engine: MuseGlimmerEngine,
+    tokenizer: BpeTokenizer,
+    cfg: ApiServerConfig,
+    dflash_block: usize,
+    dflash_verify: usize,
+    cached_tokens: Vec<u32>,
+    last_next_tok: Option<u32>,
+    logits_buf: Vec<f32>,
+}
+
+impl MuseGlimmerBackend {
+    fn sample_if_needed(
+        &mut self,
+        greedy_tok: u32,
+        req: &GenerationRequest,
+        rng: &mut SamplerRng,
+    ) -> Result<u32, String> {
+        if req.sampling.is_greedy() {
+            Ok(greedy_tok)
+        } else {
+            self.engine.copy_last_logits(&mut self.logits_buf)?;
+            Ok(rng.sample(&self.logits_buf, &req.sampling))
+        }
+    }
+}
+
+impl InferenceBackend for MuseGlimmerBackend {
+    fn encode(&self, text: &str) -> Vec<u32> {
+        self.tokenizer.encode(text)
+    }
+
+    fn cached_tokens_len(&self) -> usize {
+        self.cached_tokens.len()
+    }
+
+    fn generate(
+        &mut self,
+        req: &GenerationRequest,
+        on_piece: &mut dyn FnMut(&str) -> bool,
+    ) -> Result<BackendGenStats, String> {
+        let prompt_tokens = &req.prompt_tokens;
+        let max_ctx = self.cfg.max_ctx;
+        if prompt_tokens.is_empty() {
+            return Err("prompt produced 0 tokens".to_string());
+        }
+        if prompt_tokens.len() >= max_ctx {
+            return Err(format!(
+                "prompt length {} exceeds max_ctx {}",
+                prompt_tokens.len(),
+                max_ctx
+            ));
+        }
+
+        let is_greedy = req.sampling.is_greedy();
+        let mut rng = SamplerRng::new(req.sampling.seed);
+
+        let t_prefill = Instant::now();
+        let cached_prefix_len: usize;
+        let mut next_tok: u32;
+
+        if !self.cached_tokens.is_empty()
+            && prompt_tokens.len() > self.cached_tokens.len()
+            && prompt_tokens.starts_with(&self.cached_tokens)
+        {
+            let start = self.cached_tokens.len();
+            let diff = &prompt_tokens[start..];
+            cached_prefix_len = start;
+            let greedy = self.engine.forward_prefill(diff, start)?;
+            self.cached_tokens.extend_from_slice(diff);
+            self.last_next_tok = Some(greedy);
+            next_tok = self.sample_if_needed(greedy, req, &mut rng)?;
+        } else if is_greedy
+            && !self.cached_tokens.is_empty()
+            && prompt_tokens.as_slice() == self.cached_tokens.as_slice()
+            && self.last_next_tok.is_some()
+        {
+            cached_prefix_len = prompt_tokens.len();
+            next_tok = self.last_next_tok.unwrap();
+        } else {
+            cached_prefix_len = 0;
+            self.engine.reset_cache()?;
+            self.cached_tokens.clear();
+            self.last_next_tok = None;
+            let greedy = self.engine.forward_prefill(prompt_tokens, 0)?;
+            self.cached_tokens.extend_from_slice(prompt_tokens);
+            self.last_next_tok = Some(greedy);
+            next_tok = self.sample_if_needed(greedy, req, &mut rng)?;
+        }
+        let prefill_s = t_prefill.elapsed().as_secs_f64();
+
+        let t_decode = Instant::now();
+        let mut pos = prompt_tokens.len();
+        let mut generated = 0usize;
+        let mut utf8_buf = Utf8StreamBuf::new();
+        let mut finish_reason = "length".to_string();
+        let mut timed_out = false;
+        let mut stop_requested = false;
+
+        let eos_id = self.tokenizer.eos_id;
+        let eot_id = self.tokenizer.token_to_id.get("<|eot|>").copied();
+        let end_text_id = self.tokenizer.token_to_id.get("<|end_of_text|>").copied();
+        let is_stop_tok = |tid: u32| -> bool {
+            tid == eos_id || eot_id == Some(tid) || end_text_id == Some(tid)
+        };
+
+        let use_dflash2 = is_greedy && self.engine.has_dflash2();
+
+        if use_dflash2 {
+            while generated < req.max_tokens && pos < max_ctx {
+                if let Some(dl) = req.deadline {
+                    if Instant::now() >= dl {
+                        timed_out = true;
+                        finish_reason = "length".to_string();
+                        break;
+                    }
+                }
+                if is_stop_tok(next_tok) {
+                    finish_reason = "stop".to_string();
+                    break;
+                }
+                let should_stop = emit_token_piece(
+                    &self.tokenizer,
+                    next_tok,
+                    &mut utf8_buf,
+                    &mut *on_piece,
+                    &mut stop_requested,
+                );
+                generated += 1;
+                if should_stop || generated >= req.max_tokens || pos >= max_ctx {
+                    break;
+                }
+
+                let rem = (req.max_tokens - generated).min(max_ctx - pos - 1);
+                let k_draft = rem
+                    .min(self.dflash_verify)
+                    .min(self.dflash_block.saturating_sub(1));
+                if k_draft == 0 {
+                    let fed_tok = next_tok;
+                    let preds = self.engine.forward_verify_batch(&[fed_tok], pos)?;
+                    self.engine.dflash2_commit_verified_context(1, pos)?;
+                    self.cached_tokens.push(fed_tok);
+                    self.last_next_tok = Some(preds[0]);
+                    next_tok = preds[0];
+                    pos += 1;
+                    continue;
+                }
+
+                let draft = self.engine.dflash2_draft_tokens(
+                    next_tok,
+                    pos,
+                    self.dflash_block,
+                    k_draft,
+                )?;
+                let mut verify_toks = Vec::with_capacity(1 + draft.len());
+                verify_toks.push(next_tok);
+                verify_toks.extend_from_slice(&draft);
+
+                let preds = self.engine.forward_verify_batch(&verify_toks, pos)?;
+                let mut matched = 0usize;
+                while matched < draft.len() && preds[matched] == draft[matched] {
+                    matched += 1;
+                }
+                let n_accept = matched + 1;
+                self.engine.dflash2_commit_verified_context(n_accept, pos)?;
+                self.cached_tokens.extend_from_slice(&verify_toks[..n_accept]);
+                self.last_next_tok = Some(preds[matched]);
+                pos += n_accept;
+
+                let mut hit_stop = false;
+                for &acc_tok in &draft[..matched] {
+                    if is_stop_tok(acc_tok) {
+                        finish_reason = "stop".to_string();
+                        hit_stop = true;
+                        break;
+                    }
+                    let stop_now = emit_token_piece(
+                        &self.tokenizer,
+                        acc_tok,
+                        &mut utf8_buf,
+                        &mut *on_piece,
+                        &mut stop_requested,
+                    );
+                    generated += 1;
+                    if stop_now || generated >= req.max_tokens {
+                        hit_stop = true;
+                        break;
+                    }
+                }
+                next_tok = preds[matched];
+                if hit_stop {
+                    break;
+                }
+            }
+        } else {
+            while generated < req.max_tokens && pos < max_ctx {
+                if let Some(dl) = req.deadline {
+                    if Instant::now() >= dl {
+                        timed_out = true;
+                        finish_reason = "length".to_string();
+                        break;
+                    }
+                }
+                if is_stop_tok(next_tok) {
+                    finish_reason = "stop".to_string();
+                    break;
+                }
+                let should_stop = emit_token_piece(
+                    &self.tokenizer,
+                    next_tok,
+                    &mut utf8_buf,
+                    &mut *on_piece,
+                    &mut stop_requested,
+                );
+                generated += 1;
+                if should_stop || generated >= req.max_tokens || pos >= max_ctx {
+                    break;
+                }
+                let fed_tok = next_tok;
+                let greedy = if self.engine.has_dflash2() {
+                    let p = self.engine.forward_verify_batch(&[fed_tok], pos)?;
+                    self.engine.dflash2_commit_verified_context(1, pos)?;
+                    p[0]
+                } else {
+                    self.engine.forward_token(fed_tok, pos)?
+                };
+                self.cached_tokens.push(fed_tok);
+                self.last_next_tok = Some(greedy);
+                next_tok = self.sample_if_needed(greedy, req, &mut rng)?;
+                pos += 1;
+            }
+        }
+
+        if !stop_requested {
+            let tail = utf8_buf.flush_remaining();
+            if !tail.is_empty() {
+                let _ = on_piece(&tail);
+            }
+        }
+
+        let decode_s = t_decode.elapsed().as_secs_f64();
+        Ok(BackendGenStats {
+            prompt_tokens: prompt_tokens.len(),
+            completion_tokens: generated,
+            finish_reason,
+            prefill_s,
+            decode_s,
+            cached_prefix_len,
+            timed_out,
+        })
+    }
+}
+
+fn parse_args() -> Option<CliOptions> {
+    let args: Vec<String> = env::args().collect();
+    let default_model = env::var("BONSAI_MODEL_PATH")
+        .unwrap_or_else(|_| "./Ternary-Bonsai-2.5-27B-Unlock.gguf".to_string());
+    let mut opts = CliOptions {
+        model_path: default_model,
+        model_name_explicit: false,
+        host: "0.0.0.0".to_string(),
+        port: 8080,
+        eagle_path: None,
+        dflash_draft: None,
+        dflash_block: 4,
+        dflash_verify: 3,
+        use_graph: true,
+        attn_q8: false,
+        api_cfg: ApiServerConfig::default(),
+    };
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--model" | "-m" if i + 1 < args.len() => {
+                opts.model_path = args[i + 1].clone();
+                i += 2;
+            }
+            "--model-name" if i + 1 < args.len() => {
+                opts.api_cfg.model_name = args[i + 1].clone();
+                opts.model_name_explicit = true;
+                i += 2;
+            }
+            "--host" if i + 1 < args.len() => {
+                opts.host = args[i + 1].clone();
+                i += 2;
+            }
+            "--port" | "-p" if i + 1 < args.len() => {
+                opts.port = args[i + 1].parse().unwrap_or(8080);
+                i += 2;
+            }
+            "--planes" if i + 1 < args.len() => {
+                opts.api_cfg.planes = args[i + 1].parse().unwrap_or(3);
+                i += 2;
+            }
+            "--max-ctx" | "-c" if i + 1 < args.len() => {
+                opts.api_cfg.max_ctx = args[i + 1].parse().unwrap_or(32768);
+                i += 2;
+            }
+            "--sparse-budget" if i + 1 < args.len() => {
+                opts.api_cfg.sparse_budget = args[i + 1].parse().unwrap_or(0);
+                i += 2;
+            }
+            "--speculative" => {
+                opts.api_cfg.speculative = true;
+                i += 1;
+            }
+            "--eagle" if i + 1 < args.len() => {
+                opts.eagle_path = Some(args[i + 1].clone());
+                opts.api_cfg.eagle_enabled = true;
+                opts.api_cfg.speculative = true;
+                i += 2;
+            }
+            "--eagle-thresh" if i + 1 < args.len() => {
+                opts.api_cfg.eagle_thresh = args[i + 1].parse().unwrap_or(0.50);
+                i += 2;
+            }
+            "--no-graph" => {
+                opts.use_graph = false;
+                i += 1;
+            }
+            "--attn-q8" => {
+                opts.attn_q8 = true;
+                i += 1;
+            }
+            "--dflash-draft" if i + 1 < args.len() => {
+                opts.dflash_draft = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--dflash-block" if i + 1 < args.len() => {
+                opts.dflash_block = args[i + 1].parse().unwrap_or(16);
+                i += 2;
+            }
+            "--dflash-verify" if i + 1 < args.len() => {
+                opts.dflash_verify = args[i + 1].parse().unwrap_or(7);
+                i += 2;
+            }
+            "--enable-thinking" => {
+                opts.api_cfg.default_enable_thinking = true;
+                i += 1;
+            }
+            "--think-mode" if i + 1 < args.len() => {
+                if let Some(m) = ThinkMode::parse(&args[i + 1]) {
+                    opts.api_cfg.default_think_mode = m;
+                } else {
+                    eprintln!(
+                        "Warning: unknown --think-mode '{}', using 'passthrough'",
+                        args[i + 1]
+                    );
+                }
+                i += 2;
+            }
+            "--max-queue" if i + 1 < args.len() => {
+                opts.api_cfg.max_queue = args[i + 1].parse().unwrap_or(8);
+                i += 2;
+            }
+            "--queue-timeout" if i + 1 < args.len() => {
+                opts.api_cfg.queue_timeout_secs = args[i + 1].parse().unwrap_or(60);
+                i += 2;
+            }
+            "--request-timeout" if i + 1 < args.len() => {
+                opts.api_cfg.request_timeout_secs = args[i + 1].parse().unwrap_or(300);
+                i += 2;
+            }
+            "--help" | "-h" => {
+                println!(
+                    "Usage: ternary-swar-server [OPTIONS]\n\
+                     Options:\n\
+                       --model, -m <PATH>       GGUF model path\n\
+                       --model-name <NAME>      Model ID returned by /v1/models (default: ternary-bonsai-2.5-27b)\n\
+                       --host <ADDR>            Bind host (default: 0.0.0.0)\n\
+                       --port, -p <PORT>        Bind port (default: 8080)\n\
+                       --planes <3|2|1>         3=T-MAC LUT (default), 2=half2, 1=INT32 SWAR\n\
+                       --max-ctx, -c <N>        Max context length (default: 32768, up to 262144)\n\
+                       --sparse-budget <N>      Quest Sparse budget (0=Dense, e.g. 16384/32768 for 256K)\n\
+                       --speculative            Enable Adaptive Prompt Lookup Speculative Decoding\n\
+                       --eagle <PATH>           Enable Bottleneck EAGLE + Prompt Lookup\n\
+                       --eagle-thresh <F32>     Confidence gating threshold (default: 0.50)\n\
+                       --no-graph               Disable CUDA Graph\n\
+                       --enable-thinking        Enable <think> generation by default (default: false)\n\
+                       --think-mode <MODE>      <think> handling: passthrough (default) | split | strip\n\
+                       --max-queue <N>          Max queued requests before HTTP 429 (default: 8)\n\
+                       --queue-timeout <SEC>    Queue wait timeout before HTTP 503 (default: 60)\n\
+                       --request-timeout <SEC>  Max inference duration per request, 0=unlimited (default: 300)"
+                );
+                return None;
+            }
+            _ => i += 1,
+        }
+    }
+    Some(opts)
+}
+
+fn main() {
+    let Some(opts) = parse_args() else {
+        return;
+    };
+
+    let info = get_device_info().expect("get_device_info");
+    eprintln!(
+        "=== ternary-swar-server (OpenAI-Compatible API + SSE) ===\n\
+         GPU: {} (sm_{}{}, {} SMs)",
+        info.name, info.cc_major, info.cc_minor, info.sm_count
+    );
+
+    let gguf = GgufFile::open(&opts.model_path).unwrap_or_else(|e| {
+        eprintln!(
+            "Error: failed to open GGUF model '{}': {}\n\
+             Hint: pass --model /path/to/Ternary-Bonsai-2.5-27B-Unlock.gguf (or set BONSAI_MODEL_PATH).\n\
+             Download a PQ2_0 GGUF model from https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF",
+            opts.model_path, e
+        );
+        std::process::exit(1);
+    });
+    let tokenizer = BpeTokenizer::from_gguf(&gguf).expect("failed to load tokenizer");
+    let arch = gguf
+        .get_str("general.architecture")
+        .unwrap_or("qwen35")
+        .to_string();
+
+    let bind_addr = format!("{}:{}", opts.host, opts.port);
+
+    if arch == "muse_glimmer" {
+        let mut api_cfg = opts.api_cfg;
+        api_cfg.chat_template = ChatTemplateKind::MuseGlimmer;
+        if !opts.model_name_explicit {
+            api_cfg.model_name = "muse-glimmer-1.5-30b-ternary".to_string();
+        }
+        api_cfg.speculative = false;
+        api_cfg.eagle_enabled = false;
+        let mut engine = MuseGlimmerEngine::load(gguf, api_cfg.max_ctx, opts.attn_q8)
+            .expect("failed to load MuseGlimmerEngine");
+        engine.set_use_graph(opts.use_graph);
+        if let Some(ref df_path) = opts.dflash_draft {
+            engine.load_dflash2(df_path).expect("failed to load DFlash-2 drafter");
+            api_cfg.speculative = true;
+        }
+
+        let listener = TcpListener::bind(&bind_addr)
+            .unwrap_or_else(|e| panic!("failed to bind {}: {}", bind_addr, e));
+        eprintln!(
+            "Listening on http://{} (arch=muse_glimmer, model={}, max_ctx={}, attn={}, dflash2={}, think_mode={}, max_queue={})",
+            bind_addr,
+            api_cfg.model_name,
+            api_cfg.max_ctx,
+            if opts.attn_q8 { "Q8_0" } else { "Q4_0" },
+            engine.has_dflash2(),
+            api_cfg.default_think_mode.as_str(),
+            api_cfg.max_queue
+        );
+
+        let backend = MuseGlimmerBackend {
+            engine,
+            tokenizer,
+            cfg: api_cfg.clone(),
+            dflash_block: opts.dflash_block,
+            dflash_verify: opts.dflash_verify,
+            cached_tokens: Vec::new(),
+            last_next_tok: None,
+            logits_buf: Vec::new(),
+        };
+        let app = Arc::new(SharedApiApp::new(api_cfg, backend));
+        serve_listener(listener, app);
+        return;
+    }
+
+    let mut engine = Qwen35Engine::load(gguf, opts.api_cfg.max_ctx, opts.api_cfg.planes)
+        .expect("failed to load engine");
+    engine.set_use_graph(opts.use_graph);
+    engine.set_sparse_budget(opts.api_cfg.sparse_budget);
+    if let Some(ref ep) = opts.eagle_path {
+        engine.load_eagle_head(ep).expect("load_eagle_head failed");
+    } else if opts.api_cfg.speculative && opts.api_cfg.planes == 3 {
+        engine
+            .prepare_speculative()
+            .expect("prepare_speculative failed");
+    }
+
+    let listener = TcpListener::bind(&bind_addr)
+        .unwrap_or_else(|e| panic!("failed to bind {}: {}", bind_addr, e));
+    eprintln!(
+        "Listening on http://{} (model={}, max_ctx={}, planes={}, sparse={}, spec={}, eagle={}, think_mode={}, max_queue={}, queue_timeout={}s, req_timeout={}s)",
+        bind_addr,
+        opts.api_cfg.model_name,
+        opts.api_cfg.max_ctx,
+        opts.api_cfg.planes,
+        opts.api_cfg.sparse_budget,
+        opts.api_cfg.speculative,
+        opts.api_cfg.eagle_enabled,
+        opts.api_cfg.default_think_mode.as_str(),
+        opts.api_cfg.max_queue,
+        opts.api_cfg.queue_timeout_secs,
+        opts.api_cfg.request_timeout_secs
+    );
+
+    let backend = Qwen35Backend {
+        engine,
+        tokenizer,
+        cfg: opts.api_cfg.clone(),
+        cached_tokens: Vec::new(),
+        last_next_tok: None,
+        logits_buf: Vec::new(),
+    };
+    let app = Arc::new(SharedApiApp::new(opts.api_cfg, backend));
+    serve_listener(listener, app);
+}

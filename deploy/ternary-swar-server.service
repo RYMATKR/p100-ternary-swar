@@ -1,0 +1,33 @@
+[Unit]
+Description=p100-ternary-swar OpenAI-Compatible API Server (Bonsai 2.5 27B)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=/opt/ternary-swar
+# Adjust GPU index, model path, EAGLE head path, and port for your environment.
+# Omit `--eagle` and `--eagle-thresh` if you do not use an EAGLE draft head.
+Environment=CUDA_VISIBLE_DEVICES=0
+ExecStart=/usr/local/bin/ternary-swar-server \
+  --model /path/to/Ternary-Bonsai-2.5-27B-Unlock.gguf \
+  --model-name ternary-bonsai-2.5-27b \
+  --host 0.0.0.0 \
+  --port 8080 \
+  --planes 3 \
+  --max-ctx 32768 \
+  --eagle /opt/ternary-swar/eagle_head.bin \
+  --eagle-thresh 0.50 \
+  --think-mode passthrough \
+  --max-queue 8 \
+  --queue-timeout 60 \
+  --request-timeout 300
+Restart=on-failure
+RestartSec=5
+LimitNOFILE=65536
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
