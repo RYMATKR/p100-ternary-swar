@@ -102,7 +102,10 @@ cargo test --lib --no-default-features
 This engine auto-detects model architecture from GGUF metadata (`qwen35` / `muse_glimmer`):
 
 - **Ternary-Bonsai-2.5-27B**: [`prism-ml/Ternary-Bonsai-2.5-27B-GGUF`](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF) (use the `PQ2_0` GGUF file, e.g. `Ternary-Bonsai-2.5-27B-Unlock.gguf`)
-- **Muse-Glimmer-1.5-30B + DFlash-2**: Quantized `FWHT-512` `PQ2_0` / hybrid-Q4 GGUF converted from `meta-models/Muse-Glimmer-1.5-30B` and its 5-layer assistant `Muse-Glimmer-1.5-30B-assistant` (`--dflash-draft`)
+- **Muse-Glimmer-1.5-30B + DFlash-2**: Pre-quantized `FWHT-512` `PQ2_0` / Hybrid-22-Q4 + STE-QAT GGUF & 3-value DFlash-2 draft weights on Hugging Face: [`Ryma/Muse-Glimmer-1.5-30B-p100-ternary-GGUF`](https://huggingface.co/Ryma/Muse-Glimmer-1.5-30B-p100-ternary-GGUF) (derived from `meta-models/Muse-Glimmer-1.5-30B` & `Muse-Glimmer-1.5-30B-assistant`, Apache 2.0):
+  ```bash
+  hf download Ryma/Muse-Glimmer-1.5-30B-p100-ternary-GGUF --local-dir ./models/muse-glimmer-p100
+  ```
 
 Pass the model path via `--model /path/to/model.gguf` or environment variable `BONSAI_MODEL_PATH`.
 
@@ -142,7 +145,7 @@ Pass the model path via `--model /path/to/model.gguf` or environment variable `B
 
 # High-speed 32K inference with ternary DFlash-2 + Q8 Attention (zero RAM offload)
 ./target/release/bonsai_cli \
-  --model /path/to/Muse-Glimmer-1.5-30B-PQ2_0-fwht512-hybrid22q4-steqat.gguf \
+  --model /path/to/Muse-Glimmer-1.5-30B-PQ2_0-fwht512-mlp30q4_22-denseF16-steqat.gguf \
   --dflash-draft /path/to/Muse-Glimmer-1.5-30B-assistant-PQ2_0-fwht512-mlp3-denseF16.gguf \
   --dflash-block 4 --dflash-verify 3 \
   --attn-q8 --max-ctx 32768 \
@@ -172,7 +175,7 @@ Pass the model path via `--model /path/to/model.gguf` or environment variable `B
 # --- Muse-Glimmer-1.5-30B + Ternary DFlash-2 (32K, Zero RAM Offload, ~15.5 GiB VRAM) ---
 MG_PACK_CACHE=/path/to/cache/muse_glimmer_q8.mgcache \
 ./target/release/ternary-swar-server \
-  --model /path/to/Muse-Glimmer-1.5-30B-PQ2_0-fwht512-hybrid22q4-steqat.gguf \
+  --model /path/to/Muse-Glimmer-1.5-30B-PQ2_0-fwht512-mlp30q4_22-denseF16-steqat.gguf \
   --dflash-draft /path/to/Muse-Glimmer-1.5-30B-assistant-PQ2_0-fwht512-mlp3-denseF16.gguf \
   --dflash-block 4 --dflash-verify 3 \
   --model-name muse-glimmer-1.5-30b-ternary \

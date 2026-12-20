@@ -109,7 +109,10 @@ cargo test --lib --no-default-features
 GGUF メタデータからアーキテクチャ（`qwen35` / `muse_glimmer`）を自動判別してロードします：
 
 - **Ternary-Bonsai-2.5-27B**: [`prism-ml/Ternary-Bonsai-2.5-27B-GGUF`](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF)（`PQ2_0` 形式、例: `Ternary-Bonsai-2.5-27B-Unlock.gguf`）
-- **Muse-Glimmer-1.5-30B + DFlash-2**: `meta-models/Muse-Glimmer-1.5-30B` および 5 層ドラフトモデル `Muse-Glimmer-1.5-30B-assistant` から変換した `FWHT-512` `PQ2_0` / ハイブリッド Q4 GGUF（ドラフトは `--dflash-draft` で指定）
+- **Muse-Glimmer-1.5-30B + DFlash-2**: 量子化済み `FWHT-512` `PQ2_0` / ハイブリッド 22 層保護 + STE-QAT 本体 GGUF および 3 値 DFlash-2 ドラフトモデルを Hugging Face にて公開しています: [`Ryma/Muse-Glimmer-1.5-30B-p100-ternary-GGUF`](https://huggingface.co/Ryma/Muse-Glimmer-1.5-30B-p100-ternary-GGUF)（`meta-models/Muse-Glimmer-1.5-30B` / `Muse-Glimmer-1.5-30B-assistant` 派生、Apache 2.0）:
+  ```bash
+  hf download Ryma/Muse-Glimmer-1.5-30B-p100-ternary-GGUF --local-dir ./models/muse-glimmer-p100
+  ```
 
 モデルパスは `--model /path/to/model.gguf` または環境変数 `BONSAI_MODEL_PATH` で指定します。
 
@@ -149,7 +152,7 @@ GGUF メタデータからアーキテクチャ（`qwen35` / `muse_glimmer`）�
 
 # 32K 高速推論（3 値 DFlash-2 + Q8 Attention・RAM 退避ゼロ）
 ./target/release/bonsai_cli \
-  --model /path/to/Muse-Glimmer-1.5-30B-PQ2_0-fwht512-hybrid22q4-steqat.gguf \
+  --model /path/to/Muse-Glimmer-1.5-30B-PQ2_0-fwht512-mlp30q4_22-denseF16-steqat.gguf \
   --dflash-draft /path/to/Muse-Glimmer-1.5-30B-assistant-PQ2_0-fwht512-mlp3-denseF16.gguf \
   --dflash-block 4 --dflash-verify 3 \
   --attn-q8 --max-ctx 32768 \
@@ -179,7 +182,7 @@ GGUF メタデータからアーキテクチャ（`qwen35` / `muse_glimmer`）�
 # --- Muse-Glimmer-1.5-30B + 3 値 DFlash-2（32K・RAM 退避ゼロ・約 15.5 GiB VRAM） ---
 MG_PACK_CACHE=/path/to/cache/muse_glimmer_q8.mgcache \
 ./target/release/ternary-swar-server \
-  --model /path/to/Muse-Glimmer-1.5-30B-PQ2_0-fwht512-hybrid22q4-steqat.gguf \
+  --model /path/to/Muse-Glimmer-1.5-30B-PQ2_0-fwht512-mlp30q4_22-denseF16-steqat.gguf \
   --dflash-draft /path/to/Muse-Glimmer-1.5-30B-assistant-PQ2_0-fwht512-mlp3-denseF16.gguf \
   --dflash-block 4 --dflash-verify 3 \
   --model-name muse-glimmer-1.5-30b-ternary \
