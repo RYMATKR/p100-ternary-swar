@@ -172,6 +172,7 @@ fn main() {
                 &[ChatMessage {
                     role: "user".to_string(),
                     content: MessageContent::Text(prompt.clone()),
+                    ..Default::default()
                 }],
                 false,
             )

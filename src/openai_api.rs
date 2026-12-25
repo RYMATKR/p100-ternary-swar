@@ -1,3 +1,4 @@
+use crate::constrained::OutputConstraint;
 use crate::sampling::SamplingParams;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -108,6 +109,8 @@ pub struct GenerationRequest {
     pub deadline: Option<Instant>,
     pub enable_thinking: bool,
     pub max_thinking_tokens: Option<usize>,
+    pub constraint: Option<OutputConstraint>,
+    pub has_tools: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -326,6 +329,10 @@ pub struct ChatCompletionRequest {
     pub thinking_budget: Option<usize>,
     #[serde(default)]
     pub response_format: Option<Value>,
+    #[serde(default)]
+    pub tools: Option<Vec<Value>>,
+    #[serde(default)]
+    pub tool_choice: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -377,22 +384,31 @@ impl StopParam {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
     #[serde(default = "default_null_content")]
     pub content: MessageContent,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
+    #[serde(default)]
+    pub tool_calls: Option<Vec<Value>>,
+    #[serde(default)]
+    pub reasoning_content: Option<String>,
 }
 
 fn default_null_content() -> MessageContent {
     MessageContent::Null
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 #[serde(untagged)]
 pub enum MessageContent {
     Text(String),
     Parts(Vec<ContentPart>),
+    #[default]
     Null,
 }
 
@@ -582,6 +598,14 @@ enum MgFilterState {
     WaitHeader,
     InSelf,
     InUser,
+    InTool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MgRecipientKind {
+    Self_,
+    User,
+    Tool,
 }
 
 pub struct ThinkStreamFilter {
@@ -591,6 +615,7 @@ pub struct ThinkStreamFilter {
     mg_state: MgFilterState,
     pending: String,
     trim_after_think: bool,
+    tool_buf: String,
 }
 
 const OPEN_THINK: &str = "<think>";
@@ -617,16 +642,20 @@ fn is_prefix_of_or_starts_with(s: &str, target: &str) -> bool {
     }
 }
 
-fn mg_header_is_self(header: &str) -> bool {
+fn mg_header_kind(header: &str) -> MgRecipientKind {
     if let Some(pos) = header.rfind("to=") {
         let after = &header[pos + 3..];
         let recipient = after
             .split(|c: char| c.is_ascii_whitespace() || c == '<')
             .next()
             .unwrap_or("");
-        recipient == "self"
+        match recipient {
+            "self" => MgRecipientKind::Self_,
+            "" | "user" | "commentary" => MgRecipientKind::User,
+            _ => MgRecipientKind::Tool,
+        }
     } else {
-        false
+        MgRecipientKind::User
     }
 }
 
@@ -643,7 +672,12 @@ impl ThinkStreamFilter {
             mg_state: MgFilterState::InitialDetect,
             pending: String::new(),
             trim_after_think: false,
+            tool_buf: String::new(),
         }
+    }
+
+    pub fn take_tool_raw(&mut self) -> String {
+        std::mem::take(&mut self.tool_buf)
     }
 
     pub fn push(&mut self, piece: &str) -> FilteredDelta {
@@ -746,11 +780,20 @@ impl ThinkStreamFilter {
                         let lead = self.pending.len() - rest.len();
                         let header = rest[..msg_pos_in_rest].to_string();
                         self.pending.drain(..lead + msg_pos_in_rest + MG_MSG.len());
-                        if mg_header_is_self(&header) {
-                            self.mg_state = MgFilterState::InSelf;
-                        } else {
-                            self.mg_state = MgFilterState::InUser;
-                            self.trim_after_think = true;
+                        match mg_header_kind(&header) {
+                            MgRecipientKind::Self_ => {
+                                self.mg_state = MgFilterState::InSelf;
+                            }
+                            MgRecipientKind::Tool => {
+                                if !self.tool_buf.is_empty() {
+                                    self.tool_buf.push('\n');
+                                }
+                                self.mg_state = MgFilterState::InTool;
+                            }
+                            MgRecipientKind::User => {
+                                self.mg_state = MgFilterState::InUser;
+                                self.trim_after_think = true;
+                            }
                         }
                         continue;
                     }
@@ -760,11 +803,11 @@ impl ThinkStreamFilter {
                         let after_eq = &rest[3..];
                         after_eq.contains('\n')
                             || after_eq.contains('\r')
-                            || after_eq.len() > 48
+                            || after_eq.len() > 64
                             || after_eq
                                 .chars()
                                 .take_while(|&c| c != '<')
-                                .any(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                                .any(|c| !(c.is_ascii_alphanumeric() || c == '_' || c == '-' || c == '.'))
                     };
                     let invalid_start = maybe_start
                         && (rest.contains('\n') || rest.contains('\r') || rest.len() > 96);
@@ -778,11 +821,20 @@ impl ThinkStreamFilter {
                     if let Some(pos) = self.pending.find(MG_MSG) {
                         let header = self.pending[..pos].to_string();
                         self.pending.drain(..pos + MG_MSG.len());
-                        if mg_header_is_self(&header) {
-                            self.mg_state = MgFilterState::InSelf;
-                        } else {
-                            self.mg_state = MgFilterState::InUser;
-                            self.trim_after_think = true;
+                        match mg_header_kind(&header) {
+                            MgRecipientKind::Self_ => {
+                                self.mg_state = MgFilterState::InSelf;
+                            }
+                            MgRecipientKind::Tool => {
+                                if !self.tool_buf.is_empty() {
+                                    self.tool_buf.push('\n');
+                                }
+                                self.mg_state = MgFilterState::InTool;
+                            }
+                            MgRecipientKind::User => {
+                                self.mg_state = MgFilterState::InUser;
+                                self.trim_after_think = true;
+                            }
                         }
                         continue;
                     }
@@ -808,6 +860,23 @@ impl ThinkStreamFilter {
                         if self.mode == ThinkMode::Split {
                             out.reasoning.push_str(&self.pending[..flush_end]);
                         }
+                        self.pending.drain(..flush_end);
+                    }
+                    break;
+                }
+                MgFilterState::InTool => {
+                    if let Some(pos) = self.pending.find(MG_EOM) {
+                        if pos > 0 {
+                            self.tool_buf.push_str(&self.pending[..pos]);
+                        }
+                        self.pending.drain(..pos + MG_EOM.len());
+                        self.mg_state = MgFilterState::WaitHeader;
+                        continue;
+                    }
+                    let keep = trailing_partial_tag_len(&self.pending, MG_EOM);
+                    let flush_end = self.pending.len() - keep;
+                    if flush_end > 0 {
+                        self.tool_buf.push_str(&self.pending[..flush_end]);
                         self.pending.drain(..flush_end);
                     }
                     break;
@@ -889,6 +958,9 @@ impl ThinkStreamFilter {
                         out.content = rem;
                     }
                 }
+                MgFilterState::InTool => {
+                    self.tool_buf.push_str(&rem);
+                }
                 MgFilterState::WaitHeader => {
                     // `<|eom|>` 直後の未完制御ヘッダは破棄
                 }
@@ -899,29 +971,494 @@ impl ThinkStreamFilter {
 }
 
 // ---------------------------------------------------------------------------
+// OpenAI 互換 Tools / Function Calling ヘルパー（Muse Glimmer 公式 <atem:*> & Qwen <tool_call>）
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+fn mg_esc(s: &str) -> String {
+    s.replace("<|", "< |")
+        .replace("<image>", "< image>")
+        .replace("<video>", "< video>")
+}
+
+fn mg_esc_header(s: &str) -> String {
+    mg_esc(s).replace('\r', " ").replace('\n', " ")
+}
+
+fn mg_esc_attr(s: &str) -> String {
+    mg_esc_header(s)
+        .replace('&', "&amp;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+fn xml_unescape_attr(s: &str) -> String {
+    s.replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+fn tool_choice_is_none(tool_choice: Option<&Value>) -> bool {
+    matches!(tool_choice, Some(Value::String(s)) if s.eq_ignore_ascii_case("none"))
+}
+
+fn tool_choice_instruction(tool_choice: Option<&Value>) -> Option<String> {
+    match tool_choice {
+        Some(Value::String(s)) if s.eq_ignore_ascii_case("required") => Some(
+            "You MUST call at least one of the available tools to answer this request. Do not respond directly to the user without calling a tool.".to_string(),
+        ),
+        Some(Value::Object(obj)) => {
+            let fname = obj
+                .get("function")
+                .and_then(|f| f.get("name"))
+                .and_then(|n| n.as_str())
+                .or_else(|| obj.get("name").and_then(|n| n.as_str()));
+            fname.map(|n| {
+                format!(
+                    "You MUST call the tool function \"{}\" to answer this request.",
+                    n
+                )
+            })
+        }
+        _ => None,
+    }
+}
+
+fn extract_tool_fn_obj(tool: &Value) -> Option<(&str, String, Value)> {
+    let f = tool.get("function").unwrap_or(tool);
+    let name = f.get("name")?.as_str()?;
+    let desc = f
+        .get("description")
+        .and_then(|d| d.as_str())
+        .unwrap_or("")
+        .to_string();
+    let params = f.get("parameters").cloned().unwrap_or_else(|| json!({}));
+    Some((name, desc, params))
+}
+
+fn render_mg_tool_defs(tools: &[Value]) -> String {
+    let mut out = String::new();
+    out.push_str("In this environment you have access to a set of tools you can use to answer the user's question.\n\n");
+    out.push_str("You can invoke a function by writing a \"<atem:function_calls>\" block like the following:\n");
+    out.push_str("<atem:function_calls>\n<atem:invoke name=\"$FUNCTION_NAME\">\n<atem:parameter name=\"$PARAMETER_NAME\">$PARAMETER_VALUE</atem:parameter>\n...\n</atem:invoke>\n</atem:function_calls>\n\n");
+    out.push_str("String and scalar parameters should be specified as is, while lists and objects should use JSON format. Note that spaces for string values are not stripped. The output is not expected to be valid XML and is parsed with regular expressions.\n");
+    out.push_str("Here are the functions available in JSONSchema format:\n");
+    out.push_str("// Tool metadata\n{\"name\": \"\", \"description\": \"\"}\n// Function schemas");
+
+    for tool in tools {
+        if let Some((name, desc, mut params)) = extract_tool_fn_obj(tool) {
+            let p_str = if let Some(map) = params.as_object_mut() {
+                if map.is_empty() {
+                    "{\"type\": \"object\", \"properties\": {}, \"additionalProperties\": false}"
+                        .to_string()
+                } else {
+                    if !map.contains_key("additionalProperties") {
+                        map.insert("additionalProperties".to_string(), Value::Bool(false));
+                    }
+                    serde_json::to_string(&params).unwrap_or_else(|_| "{}".to_string())
+                }
+            } else {
+                serde_json::to_string(&params).unwrap_or_else(|_| "{}".to_string())
+            };
+            let name_json = serde_json::to_string(name).unwrap_or_else(|_| format!("\"{}\"", name));
+            let desc_json = serde_json::to_string(&desc).unwrap_or_else(|_| "\"\"".to_string());
+            out.push_str(&format!(
+                "\n{{\"name\": {}, \"description\": {}, \"parameters\": {}}}",
+                mg_esc(&name_json),
+                mg_esc(&desc_json),
+                mg_esc(&p_str)
+            ));
+        }
+    }
+
+    out.push_str("\n\nHere are examples of how to call functions in the tool set. To make parallel tool calls, emit each call as its own message (one tool call per message) in consecutive messages, as shown below:\n");
+    out.push_str("(If the tool namespace is not specified, invoke the function directly as `example_function_name_1` rather than `example_tool_name_1.example_function_name_1`)\n\n");
+    out.push_str("to=example_tool_name_1.example_function_name_1\n\n");
+    out.push_str("<atem:function_calls>\n<atem:invoke name=\"example_tool_name_1.example_function_name_1\">\n");
+    out.push_str("<atem:parameter name=\"example_parameter_1\">value_1</atem:parameter>\n");
+    out.push_str("</atem:invoke>\n</atem:function_calls>\n\n");
+    out.push_str("Tool Use Constraints:\n");
+    out.push_str("You can only invoke one tool call in a single message. To invoke multiple tools in parallel, emit them across separate messages in the same assistant turn, one per message.");
+    out
+}
+
+fn render_mg_valid_recipients(tools: Option<&[Value]>) -> String {
+    let mut recipients = vec!["\"self\"".to_string(), "\"commentary\"".to_string()];
+    let mut out = String::from(
+        "Use the appropriate recipient for each message:\n\n\
+         - \"self\": private reasoning and tool planning.\n\
+         - \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n",
+    );
+    if let Some(ts) = tools {
+        if let Some(first_name) = ts
+            .iter()
+            .filter_map(extract_tool_fn_obj)
+            .map(|(n, _, _)| n.to_string())
+            .next()
+        {
+            recipients.push(format!("\"[func_name] (e.g., {})\"", mg_esc_header(&first_name)));
+            out.push_str("- \"tool\" or \"[tool name]\": the name of the tool to call.\n");
+        }
+    }
+    recipients.push("\"user\"".to_string());
+    out.push_str(
+        "- \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n",
+    );
+    out.push_str(&format!("# Valid recipients: {}.", recipients.join(", ")));
+    out
+}
+
+fn render_mg_atem_call(tc: &Value) -> Option<(String, String)> {
+    let func = tc.get("function")?;
+    let name = func.get("name")?.as_str()?.to_string();
+    let args_val = match func.get("arguments") {
+        Some(Value::String(s)) => serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({})),
+        Some(v) => v.clone(),
+        None => json!({}),
+    };
+    let mut out = format!(
+        "<atem:function_calls>\n<atem:invoke name=\"{}\">\n",
+        mg_esc_attr(&name)
+    );
+    if let Some(map) = args_val.as_object() {
+        for (k, v) in map {
+            out.push_str(&format!("<atem:parameter name=\"{}\">", mg_esc_attr(k)));
+            match v {
+                Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+                Value::Null => out.push_str("null"),
+                Value::String(s) => out.push_str(&mg_esc(s)),
+                other => out.push_str(&mg_esc(&other.to_string())),
+            }
+            out.push_str("</atem:parameter>\n");
+        }
+    }
+    out.push_str("</atem:invoke>\n</atem:function_calls>");
+    Some((name, out))
+}
+
+fn lookup_param_type<'a>(tools: Option<&'a [Value]>, fn_name: &str, param_name: &str) -> Option<&'a str> {
+    let ts = tools?;
+    for tool in ts {
+        let f = tool.get("function").unwrap_or(tool);
+        if f.get("name").and_then(|n| n.as_str()) == Some(fn_name) {
+            return f
+                .get("parameters")
+                .and_then(|p| p.get("properties"))
+                .and_then(|pr| pr.get(param_name))
+                .and_then(|prop| prop.get("type"))
+                .and_then(|t| t.as_str());
+        }
+    }
+    None
+}
+
+fn coerce_atem_param_value(raw: &str, expected_type: Option<&str>) -> Value {
+    match expected_type {
+        Some("string") => Value::String(raw.to_string()),
+        Some("integer") => {
+            if let Ok(i) = raw.trim().parse::<i64>() {
+                Value::Number(i.into())
+            } else {
+                Value::String(raw.to_string())
+            }
+        }
+        Some("number") => {
+            if let Ok(n) = serde_json::from_str::<serde_json::Number>(raw.trim()) {
+                Value::Number(n)
+            } else {
+                Value::String(raw.to_string())
+            }
+        }
+        Some("boolean") => match raw.trim() {
+            "true" => Value::Bool(true),
+            "false" => Value::Bool(false),
+            _ => Value::String(raw.to_string()),
+        },
+        Some("array") | Some("object") => {
+            serde_json::from_str::<Value>(raw.trim()).unwrap_or_else(|_| Value::String(raw.to_string()))
+        }
+        _ => {
+            let trimmed = raw.trim();
+            if trimmed == "true" {
+                Value::Bool(true)
+            } else if trimmed == "false" {
+                Value::Bool(false)
+            } else if trimmed == "null" {
+                Value::Null
+            } else if (trimmed.starts_with('{') && trimmed.ends_with('}'))
+                || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+            {
+                serde_json::from_str::<Value>(trimmed)
+                    .unwrap_or_else(|_| Value::String(raw.to_string()))
+            } else {
+                Value::String(raw.to_string())
+            }
+        }
+    }
+}
+
+fn parse_atem_invokes_from_str(src: &str, tools: Option<&[Value]>, calls: &mut Vec<ParsedToolCall>) {
+    let mut rest = src;
+    while let Some(inv_start) = rest.find("<atem:invoke") {
+        let after_tag = &rest[inv_start + "<atem:invoke".len()..];
+        let Some(gt_pos) = after_tag.find('>') else {
+            break;
+        };
+        let header_attrs = &after_tag[..gt_pos];
+        let fn_name = extract_xml_attr(header_attrs, "name")
+            .map(|s| xml_unescape_attr(&s))
+            .unwrap_or_default();
+        let body_start = &after_tag[gt_pos + 1..];
+        let (body, next_rest) = if let Some(end_pos) = body_start.find("</atem:invoke>") {
+            (&body_start[..end_pos], &body_start[end_pos + "</atem:invoke>".len()..])
+        } else {
+            (body_start, "")
+        };
+        if !fn_name.is_empty() {
+            let mut args = serde_json::Map::new();
+            let mut p_rest = body;
+            while let Some(p_start) = p_rest.find("<atem:parameter") {
+                let p_after = &p_rest[p_start + "<atem:parameter".len()..];
+                let Some(p_gt) = p_after.find('>') else {
+                    break;
+                };
+                let p_attrs = &p_after[..p_gt];
+                let p_name = extract_xml_attr(p_attrs, "name")
+                    .map(|s| xml_unescape_attr(&s))
+                    .unwrap_or_default();
+                let val_start = &p_after[p_gt + 1..];
+                let (val_raw, p_next) = if let Some(p_end) = val_start.find("</atem:parameter>") {
+                    (&val_start[..p_end], &val_start[p_end + "</atem:parameter>".len()..])
+                } else {
+                    (val_start, "")
+                };
+                if !p_name.is_empty() {
+                    let expected = lookup_param_type(tools, &fn_name, &p_name);
+                    args.insert(p_name, coerce_atem_param_value(val_raw, expected));
+                }
+                p_rest = p_next;
+            }
+            let cid = format!("call_p100_{}", REQ_COUNTER.fetch_add(1, Ordering::Relaxed));
+            let arguments = serde_json::to_string(&Value::Object(args))
+                .unwrap_or_else(|_| "{}".to_string());
+            calls.push(ParsedToolCall {
+                id: cid,
+                name: fn_name,
+                arguments,
+            });
+        }
+        rest = next_rest;
+    }
+}
+
+fn extract_xml_attr(attrs: &str, key: &str) -> Option<String> {
+    for quote in ['"', '\''] {
+        let pat = format!("{}={}", key, quote);
+        if let Some(pos) = attrs.find(&pat) {
+            let after = &attrs[pos + pat.len()..];
+            if let Some(end) = after.find(quote) {
+                return Some(after[..end].to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_qwen_tool_calls_from_str(src: &str, calls: &mut Vec<ParsedToolCall>) -> String {
+    let mut cleaned = String::new();
+    let mut rest = src;
+    while let Some(s) = rest.find("<tool_call>") {
+        cleaned.push_str(&rest[..s]);
+        let after = &rest[s + "<tool_call>".len()..];
+        let (inner, next_rest) = if let Some(e) = after.find("</tool_call>") {
+            (&after[..e], &after[e + "</tool_call>".len()..])
+        } else {
+            (after, "")
+        };
+        if let Ok(v) = serde_json::from_str::<Value>(inner.trim()) {
+            if let Some(name) = v.get("name").and_then(|n| n.as_str()) {
+                let args = match v.get("arguments") {
+                    Some(Value::String(s)) => s.clone(),
+                    Some(other) => other.to_string(),
+                    None => "{}".to_string(),
+                };
+                let cid = format!("call_p100_{}", REQ_COUNTER.fetch_add(1, Ordering::Relaxed));
+                calls.push(ParsedToolCall {
+                    id: cid,
+                    name: name.to_string(),
+                    arguments: args,
+                });
+            }
+        }
+        rest = next_rest;
+    }
+    cleaned.push_str(rest);
+    cleaned
+}
+
+fn strip_atem_blocks(src: &str) -> String {
+    let mut cleaned = String::new();
+    let mut rest = src;
+    while let Some(s) = rest.find("<atem:function_calls>") {
+        cleaned.push_str(&rest[..s]);
+        let after = &rest[s + "<atem:function_calls>".len()..];
+        if let Some(e) = after.find("</atem:function_calls>") {
+            rest = &after[e + "</atem:function_calls>".len()..];
+        } else {
+            rest = "";
+            break;
+        }
+    }
+    cleaned.push_str(rest);
+    cleaned
+}
+
+/// 生成テキスト (`content`) と `ThinkStreamFilter::take_tool_raw()` から OpenAI 互換 `tool_calls` を抽出する
+pub fn extract_tool_calls_from_text(
+    content: &mut String,
+    tool_raw: &str,
+    tools: Option<&[Value]>,
+) -> Vec<ParsedToolCall> {
+    let mut calls = Vec::new();
+    if !tool_raw.is_empty() {
+        parse_atem_invokes_from_str(tool_raw, tools, &mut calls);
+    }
+    if content.contains("<atem:invoke") {
+        parse_atem_invokes_from_str(content, tools, &mut calls);
+        *content = strip_atem_blocks(content).trim().to_string();
+    }
+    if content.contains("<tool_call>") {
+        let cleaned = parse_qwen_tool_calls_from_str(content, &mut calls);
+        *content = cleaned.trim().to_string();
+    }
+    calls
+}
+
+// ---------------------------------------------------------------------------
 // Qwen3.5 / Bonsai チャットテンプレート整形
 // ---------------------------------------------------------------------------
 
 pub fn format_qwen35_chat(messages: &[ChatMessage], enable_thinking: bool) -> String {
+    format_qwen35_chat_full(messages, enable_thinking, None, None, None)
+}
+
+pub fn format_qwen35_chat_full(
+    messages: &[ChatMessage],
+    enable_thinking: bool,
+    tools: Option<&[Value]>,
+    tool_choice: Option<&Value>,
+    response_format: Option<&Value>,
+) -> String {
+    let active_tools = tools.filter(|t| !t.is_empty() && !tool_choice_is_none(tool_choice));
+    let mut extra_sys = Vec::new();
+    if let Some(ts) = active_tools {
+        let mut tblock = String::from(
+            "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n\
+             You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n",
+        );
+        for t in ts {
+            tblock.push_str(&t.to_string());
+            tblock.push('\n');
+        }
+        tblock.push_str(
+            "</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n\
+             <tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>",
+        );
+        if let Some(inst) = tool_choice_instruction(tool_choice) {
+            tblock.push_str("\n\n");
+            tblock.push_str(&inst);
+        }
+        extra_sys.push(tblock);
+    }
+    if let Some(rf) = response_format {
+        if let Some(kind) = rf.get("type").and_then(|t| t.as_str()) {
+            if kind == "json_schema" {
+                if let Some(schema) = rf.get("json_schema").and_then(|js| js.get("schema")) {
+                    extra_sys.push(format!(
+                        "Respond strictly with valid JSON conforming to this schema: {}",
+                        schema
+                    ));
+                }
+            } else if kind == "json_object" {
+                extra_sys.push("Respond strictly with a valid JSON object only.".to_string());
+            }
+        }
+    }
+
     let mut s = String::new();
-    for m in messages {
+    let has_leading_sys = messages
+        .first()
+        .map(|m| matches!(m.role.trim(), "system" | "developer"))
+        .unwrap_or(false);
+    if !has_leading_sys && !extra_sys.is_empty() {
+        s.push_str("<|im_start|>system\n");
+        s.push_str(&extra_sys.join("\n\n"));
+        s.push_str("<|im_end|>\n");
+    }
+
+    for (idx, m) in messages.iter().enumerate() {
         let raw_role = m.role.trim();
-        // OpenAI 新 SDK / CrewAI の developer ロールを system として正規化
         let role = if raw_role == "developer" {
             "system"
         } else {
             raw_role
         };
-        let content = m.content.as_plain_text();
+        let mut content = m.content.as_plain_text();
+        if idx == 0 && has_leading_sys && !extra_sys.is_empty() {
+            if !content.is_empty() {
+                content.push_str("\n\n");
+            }
+            content.push_str(&extra_sys.join("\n\n"));
+        }
+
+        if role == "tool" {
+            s.push_str("<|im_start|>user\n<tool_response>\n");
+            s.push_str(&content);
+            s.push_str("\n</tool_response><|im_end|>\n");
+            continue;
+        }
+
         s.push_str("<|im_start|>");
         s.push_str(role);
         s.push('\n');
-        // 前ターンの assistant 出力にも同じ <think>\n\n</think>\n\n プレフィックスを揃えることで
-        // マルチターン連続会話時の Prefix KV + 48層 GDN キャッシュを 100% ヒットさせる
-        if role == "assistant" && !enable_thinking && !content.starts_with("<think>") {
-            s.push_str("<think>\n\n</think>\n\n");
+        if role == "assistant" {
+            if !enable_thinking && !content.starts_with("<think>") {
+                s.push_str("<think>\n\n</think>\n\n");
+            }
+            s.push_str(&content);
+            if let Some(ref tcs) = m.tool_calls {
+                for tc in tcs {
+                    if let Some(func) = tc.get("function") {
+                        let name = func.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                        let args = match func.get("arguments") {
+                            Some(Value::String(st)) => {
+                                serde_json::from_str::<Value>(st).unwrap_or_else(|_| json!({}))
+                            }
+                            Some(v) => v.clone(),
+                            None => json!({}),
+                        };
+                        if !content.is_empty() {
+                            s.push('\n');
+                        }
+                        s.push_str("<tool_call>\n");
+                        s.push_str(&json!({"name": name, "arguments": args}).to_string());
+                        s.push_str("\n</tool_call>");
+                    }
+                }
+            }
+        } else {
+            s.push_str(&content);
         }
-        s.push_str(&content);
         s.push_str("<|im_end|>\n");
     }
     s.push_str("<|im_start|>assistant\n");
@@ -932,7 +1469,7 @@ pub fn format_qwen35_chat(messages: &[ChatMessage], enable_thinking: bool) -> St
 }
 
 pub fn format_muse_glimmer_chat(messages: &[ChatMessage], enable_thinking: bool) -> String {
-    format_muse_glimmer_chat_with_budget(messages, enable_thinking, None)
+    format_muse_glimmer_chat_full(messages, enable_thinking, None, None, None, None)
 }
 
 pub fn format_muse_glimmer_chat_with_budget(
@@ -940,19 +1477,40 @@ pub fn format_muse_glimmer_chat_with_budget(
     enable_thinking: bool,
     max_thinking_tokens: Option<usize>,
 ) -> String {
+    format_muse_glimmer_chat_full(
+        messages,
+        enable_thinking,
+        max_thinking_tokens,
+        None,
+        None,
+        None,
+    )
+}
+
+pub fn format_muse_glimmer_chat_full(
+    messages: &[ChatMessage],
+    enable_thinking: bool,
+    max_thinking_tokens: Option<usize>,
+    tools: Option<&[Value]>,
+    tool_choice: Option<&Value>,
+    response_format: Option<&Value>,
+) -> String {
+    let active_tools = tools.filter(|t| !t.is_empty() && !tool_choice_is_none(tool_choice));
+
     let mut s = String::from("<|begin_of_text|>");
     let mut sys_instructions: Option<String> = None;
     let mut rest_start = 0usize;
     if let Some(first) = messages.first() {
         let r = first.role.trim();
         if r == "system" || r == "developer" {
-            sys_instructions = Some(first.content.as_plain_text());
+            sys_instructions = Some(mg_esc(&first.content.as_plain_text()));
             rest_start = 1;
         }
     }
 
     let mut sys_parts = vec![
-        "You are an open source large language model trained by Meta Superintelligence Labs".to_string(),
+        "You are an open source large language model trained by Meta Superintelligence Labs"
+            .to_string(),
         "Knowledge cutoff: 2026-02-28.".to_string(),
     ];
     if let Some(inst) = sys_instructions {
@@ -960,6 +1518,30 @@ pub fn format_muse_glimmer_chat_with_budget(
             sys_parts.push(inst);
         }
     }
+    if let Some(ts) = active_tools {
+        sys_parts.push(render_mg_tool_defs(ts));
+        if let Some(inst) = tool_choice_instruction(tool_choice) {
+            sys_parts.push(inst);
+        }
+    }
+    if let Some(rf) = response_format {
+        if let Some(kind) = rf.get("type").and_then(|t| t.as_str()) {
+            if kind == "json_schema" {
+                if let Some(schema) = rf.get("json_schema").and_then(|js| js.get("schema")) {
+                    sys_parts.push(format!(
+                        "In your final response to the user's latest message the output must adhere to the following json schema: {}",
+                        mg_esc(&schema.to_string())
+                    ));
+                }
+            } else if kind == "json_object" {
+                sys_parts.push(
+                    "In your final response to the user's latest message the output must be a valid JSON object only."
+                        .to_string(),
+                );
+            }
+        }
+    }
+
     let effort = if enable_thinking {
         match max_thinking_tokens {
             Some(b) if b > 0 => b.clamp(16, 512).to_string(),
@@ -969,21 +1551,20 @@ pub fn format_muse_glimmer_chat_with_budget(
         "8".to_string()
     };
     sys_parts.push(format!("Reasoning strength: {}.", effort));
-    sys_parts.push(
-        "Use the appropriate recipient for each message:\n\n\
-         - \"self\": private reasoning and tool planning.\n\
-         - \"commentary\": user-visible intermediate updates while the assistant will continue working, including messages sent to the user before or between tool calls.\n\
-         - \"user\": messages that end the assistant turn, such as a completed response or clarification question that waits for the user's reply; do not use for pre-tool updates or partial responses.\n\n\
-         # Valid recipients: \"self\", \"commentary\", \"user\"."
-            .to_string(),
-    );
+    sys_parts.push(render_mg_valid_recipients(active_tools));
     s.push_str("<|start|>system<|message|>");
     s.push_str(&sys_parts.join("\n\n"));
     s.push_str("<|eot|>");
 
-    for m in &messages[rest_start..] {
+    let rest = &messages[rest_start..];
+    for (idx, m) in rest.iter().enumerate() {
         let role = m.role.trim();
-        let content = m.content.as_plain_text();
+        let content = mg_esc(&m.content.as_plain_text());
+        let end_tok = if idx + 1 < rest.len() && rest[idx + 1].role.trim() == role {
+            "<|eom|>"
+        } else {
+            "<|eot|>"
+        };
         match role {
             "system" | "developer" => {
                 s.push_str("<|start|>");
@@ -997,7 +1578,71 @@ pub fn format_muse_glimmer_chat_with_budget(
                 s.push_str(&content);
                 s.push_str("<|eot|>");
             }
+            "tool" => {
+                // name 未指定時は直前の assistant.tool_calls から tool_call_id 逆引き
+                let resolved_name = m
+                    .name
+                    .clone()
+                    .filter(|n| !n.is_empty())
+                    .or_else(|| {
+                        let tcid = m.tool_call_id.as_deref()?;
+                        for prev in messages {
+                            if let Some(ref tcs) = prev.tool_calls {
+                                for tc in tcs {
+                                    if tc.get("id").and_then(|i| i.as_str()) == Some(tcid) {
+                                        if let Some(n) = tc
+                                            .get("function")
+                                            .and_then(|f| f.get("name"))
+                                            .and_then(|n| n.as_str())
+                                        {
+                                            return Some(n.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Some(tcid.to_string())
+                    })
+                    .unwrap_or_else(|| "tool".to_string());
+                s.push_str("<|start|>tool ");
+                s.push_str(&mg_esc_header(&resolved_name));
+                s.push_str("<|message|><tool_output name=\"");
+                s.push_str(&mg_esc_attr(&resolved_name));
+                s.push_str("\">\n");
+                s.push_str(&content);
+                s.push_str("\n</tool_output><|eot|>");
+            }
             "assistant" => {
+                if let Some(ref reasoning) = m.reasoning_content {
+                    if !reasoning.is_empty() {
+                        s.push_str("<|start|>assistant to=self<|message|>");
+                        s.push_str(&mg_esc(reasoning));
+                        s.push_str("<|eom|>");
+                    }
+                }
+                if let Some(ref tcs) = m.tool_calls {
+                    if !tcs.is_empty() {
+                        if !content.is_empty() {
+                            s.push_str("<|start|>assistant to=commentary<|message|>");
+                            s.push_str(&content);
+                            s.push_str("<|eom|>");
+                        }
+                        for (ti, tc) in tcs.iter().enumerate() {
+                            if let Some((tname, atem)) = render_mg_atem_call(tc) {
+                                s.push_str("<|start|>assistant to=");
+                                s.push_str(&mg_esc_header(&tname));
+                                s.push_str("<|message|>");
+                                s.push_str(&atem);
+                                s.push_str(if ti + 1 == tcs.len() {
+                                    end_tok
+                                } else {
+                                    "<|eom|>"
+                                });
+                            }
+                        }
+                        continue;
+                    }
+                }
                 s.push_str("<|start|>assistant to=user<|message|>");
                 s.push_str(&content);
                 s.push_str("<|eot|>");
@@ -1012,7 +1657,8 @@ pub fn format_muse_glimmer_chat_with_budget(
         }
     }
 
-    if enable_thinking {
+    // tools 有効時はモデルが to=<tool_name> も選べるよう recipient を開いたまま開始する
+    if enable_thinking || active_tools.is_some() {
         s.push_str("<|start|>assistant");
     } else {
         s.push_str("<|start|>assistant to=user<|message|>");
@@ -1025,7 +1671,7 @@ pub fn format_chat_messages(
     messages: &[ChatMessage],
     enable_thinking: bool,
 ) -> String {
-    format_chat_messages_with_budget(kind, messages, enable_thinking, None)
+    format_chat_messages_full(kind, messages, enable_thinking, None, None, None, None)
 }
 
 pub fn format_chat_messages_with_budget(
@@ -1034,11 +1680,38 @@ pub fn format_chat_messages_with_budget(
     enable_thinking: bool,
     max_thinking_tokens: Option<usize>,
 ) -> String {
+    format_chat_messages_full(
+        kind,
+        messages,
+        enable_thinking,
+        max_thinking_tokens,
+        None,
+        None,
+        None,
+    )
+}
+
+pub fn format_chat_messages_full(
+    kind: ChatTemplateKind,
+    messages: &[ChatMessage],
+    enable_thinking: bool,
+    max_thinking_tokens: Option<usize>,
+    tools: Option<&[Value]>,
+    tool_choice: Option<&Value>,
+    response_format: Option<&Value>,
+) -> String {
     match kind {
-        ChatTemplateKind::Qwen35 => format_qwen35_chat(messages, enable_thinking),
-        ChatTemplateKind::MuseGlimmer => {
-            format_muse_glimmer_chat_with_budget(messages, enable_thinking, max_thinking_tokens)
+        ChatTemplateKind::Qwen35 => {
+            format_qwen35_chat_full(messages, enable_thinking, tools, tool_choice, response_format)
         }
+        ChatTemplateKind::MuseGlimmer => format_muse_glimmer_chat_full(
+            messages,
+            enable_thinking,
+            max_thinking_tokens,
+            tools,
+            tool_choice,
+            response_format,
+        ),
     }
 }
 
@@ -1305,7 +1978,9 @@ fn write_sse_end(stream: &mut TcpStream) {
 // エンドポイントハンドラ
 // ---------------------------------------------------------------------------
 
-fn validate_response_format(rf: &Option<Value>) -> Result<Option<String>, (String, &'static str)> {
+fn validate_response_format(
+    rf: &Option<Value>,
+) -> Result<Option<OutputConstraint>, (String, &'static str)> {
     let Some(v) = rf else {
         return Ok(None);
     };
@@ -1320,7 +1995,22 @@ fn validate_response_format(rf: &Option<Value>) -> Result<Option<String>, (Strin
         .and_then(|t| t.as_str())
         .unwrap_or("text");
     match kind {
-        "text" | "json_object" | "json_schema" => Ok(Some(kind.to_string())),
+        "text" => Ok(None),
+        "json_object" => Ok(Some(OutputConstraint::JsonObject)),
+        "json_schema" => {
+            let schema = obj
+                .get("json_schema")
+                .and_then(|js| js.get("schema"))
+                .or_else(|| obj.get("schema"));
+            match schema {
+                Some(s) if s.is_object() => Ok(Some(OutputConstraint::JsonSchema(s.clone()))),
+                _ => Err((
+                    "response_format.type='json_schema' requires a JSON object in json_schema.schema"
+                        .to_string(),
+                    "response_format",
+                )),
+            }
+        }
         other => Err((
             format!(
                 "unsupported response_format.type '{}'; supported: text, json_object, json_schema",
@@ -1381,8 +2071,8 @@ fn handle_chat_completions<B: InferenceBackend>(
         return;
     }
 
-    let rf_kind = match validate_response_format(&parsed.response_format) {
-        Ok(k) => k,
+    let output_constraint = match validate_response_format(&parsed.response_format) {
+        Ok(c) => c,
         Err((msg, param)) => {
             write_json_response(
                 stream,
@@ -1391,6 +2081,17 @@ fn handle_chat_completions<B: InferenceBackend>(
             );
             return;
         }
+    };
+    let active_tools_flag = parsed
+        .tools
+        .as_deref()
+        .map(|t| !t.is_empty() && !tool_choice_is_none(parsed.tool_choice.as_ref()))
+        .unwrap_or(false);
+    // tools 有効時は tool_calls 形式を阻害しないよう JSON 制約は未適用（tools 無し時のみ厳密制約）
+    let active_constraint = if active_tools_flag {
+        None
+    } else {
+        output_constraint
     };
 
     let think_mode = if let Some(ref tm) = parsed.think_mode {
@@ -1477,11 +2178,14 @@ fn handle_chat_completions<B: InferenceBackend>(
     };
 
     // 2. チャットテンプレート整形 & トークン化 & 長さバリデーション
-    let formatted = format_chat_messages_with_budget(
+    let formatted = format_chat_messages_full(
         app.cfg.chat_template,
         &parsed.messages,
         enable_thinking,
         max_thinking_tokens,
+        parsed.tools.as_deref(),
+        parsed.tool_choice.as_ref(),
+        parsed.response_format.as_ref(),
     );
     let prompt_tokens = backend.encode(&formatted);
     if prompt_tokens.is_empty() {
@@ -1523,15 +2227,6 @@ fn handle_chat_completions<B: InferenceBackend>(
         None
     };
 
-    if let Some(ref kind) = rf_kind {
-        if kind == "json_object" || kind == "json_schema" {
-            eprintln!(
-                "[{}] Note: response_format={} accepted (unconstrained decoding; prompt-guided JSON)",
-                req_id, kind
-            );
-        }
-    }
-
     let gen_req = GenerationRequest {
         prompt_tokens,
         max_tokens,
@@ -1539,10 +2234,22 @@ fn handle_chat_completions<B: InferenceBackend>(
         deadline,
         enable_thinking,
         max_thinking_tokens,
+        constraint: active_constraint,
+        has_tools: active_tools_flag,
     };
 
     let mut stop_filter = StopSequenceFilter::new(stop_strings);
-    let mut think_filter = ThinkStreamFilter::new_for_template(think_mode, app.cfg.chat_template);
+    // Muse Glimmer で tools が有効な場合、Passthrough であっても to=<tool_name> を分離してパースする
+    let effective_filter_mode = if active_tools_flag
+        && app.cfg.chat_template == ChatTemplateKind::MuseGlimmer
+        && think_mode == ThinkMode::Passthrough
+    {
+        ThinkMode::Split
+    } else {
+        think_mode
+    };
+    let mut think_filter =
+        ThinkStreamFilter::new_for_template(effective_filter_mode, app.cfg.chat_template);
 
     if is_stream {
         let attr_hdr = attribution_header(&app.cfg);
@@ -1567,8 +2274,10 @@ fn handle_chat_completions<B: InferenceBackend>(
 
         let mut disconnected = false;
         let mut piece_ticks = 0usize;
-        let send_filtered = |stream: &mut TcpStream, fd: FilteredDelta| -> bool {
-            if !fd.reasoning.is_empty() {
+        let mut sse_content_buf = String::new();
+        let buffer_for_tools = active_tools_flag;
+        let send_filtered = |stream: &mut TcpStream, fd: FilteredDelta, buf_content: &mut String| -> bool {
+            if !fd.reasoning.is_empty() && think_mode == ThinkMode::Split {
                 let chunk = json!({
                     "id": req_id,
                     "object": "chat.completion.chunk",
@@ -1586,20 +2295,24 @@ fn handle_chat_completions<B: InferenceBackend>(
                 }
             }
             if !fd.content.is_empty() {
-                let chunk = json!({
-                    "id": req_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": model_id,
-                    "choices": [{
-                        "index": 0,
-                        "delta": {"content": fd.content},
-                        "logprobs": Value::Null,
-                        "finish_reason": Value::Null
-                    }]
-                });
-                if write_sse_chunk(stream, &chunk.to_string()).is_err() {
-                    return false;
+                if buffer_for_tools {
+                    buf_content.push_str(&fd.content);
+                } else {
+                    let chunk = json!({
+                        "id": req_id,
+                        "object": "chat.completion.chunk",
+                        "created": created,
+                        "model": model_id,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {"content": fd.content},
+                            "logprobs": Value::Null,
+                            "finish_reason": Value::Null
+                        }]
+                    });
+                    if write_sse_chunk(stream, &chunk.to_string()).is_err() {
+                        return false;
+                    }
                 }
             }
             true
@@ -1611,8 +2324,8 @@ fn handle_chat_completions<B: InferenceBackend>(
             let mut wrote_any = false;
             if !emitted.is_empty() {
                 let fd = think_filter.push(&emitted);
-                wrote_any = !fd.reasoning.is_empty() || !fd.content.is_empty();
-                if !send_filtered(stream, fd) {
+                wrote_any = !fd.reasoning.is_empty() || (!buffer_for_tools && !fd.content.is_empty());
+                if !send_filtered(stream, fd, &mut sse_content_buf) {
                     disconnected = true;
                     return false;
                 }
@@ -1631,13 +2344,65 @@ fn handle_chat_completions<B: InferenceBackend>(
                     let rem_stop = stop_filter.flush();
                     if !rem_stop.is_empty() {
                         let fd = think_filter.push(&rem_stop);
-                        let _ = send_filtered(stream, fd);
+                        let _ = send_filtered(stream, fd, &mut sse_content_buf);
                     }
                     let fd_tail = think_filter.flush();
-                    let _ = send_filtered(stream, fd_tail);
+                    let _ = send_filtered(stream, fd_tail, &mut sse_content_buf);
 
                     if stop_filter.hit_stop() {
                         g.finish_reason = "stop".to_string();
+                    }
+
+                    if buffer_for_tools {
+                        let tool_raw = think_filter.take_tool_raw();
+                        let calls = extract_tool_calls_from_text(
+                            &mut sse_content_buf,
+                            &tool_raw,
+                            parsed.tools.as_deref(),
+                        );
+                        if !sse_content_buf.is_empty() {
+                            let c_chunk = json!({
+                                "id": req_id,
+                                "object": "chat.completion.chunk",
+                                "created": created,
+                                "model": model_id,
+                                "choices": [{
+                                    "index": 0,
+                                    "delta": {"content": sse_content_buf},
+                                    "logprobs": Value::Null,
+                                    "finish_reason": Value::Null
+                                }]
+                            });
+                            let _ = write_sse_chunk(stream, &c_chunk.to_string());
+                        }
+                        if !calls.is_empty() {
+                            for (ci, tc) in calls.iter().enumerate() {
+                                let tc_chunk = json!({
+                                    "id": req_id,
+                                    "object": "chat.completion.chunk",
+                                    "created": created,
+                                    "model": model_id,
+                                    "choices": [{
+                                        "index": 0,
+                                        "delta": {
+                                            "tool_calls": [{
+                                                "index": ci,
+                                                "id": tc.id,
+                                                "type": "function",
+                                                "function": {
+                                                    "name": tc.name,
+                                                    "arguments": tc.arguments
+                                                }
+                                            }]
+                                        },
+                                        "logprobs": Value::Null,
+                                        "finish_reason": Value::Null
+                                    }]
+                                });
+                                let _ = write_sse_chunk(stream, &tc_chunk.to_string());
+                            }
+                            g.finish_reason = "tool_calls".to_string();
+                        }
                     }
 
                     let end_chunk = json!({
@@ -1760,10 +2525,43 @@ fn handle_chat_completions<B: InferenceBackend>(
                         g.finish_reason = "stop".to_string();
                     }
 
-                    let mut msg = json!({
-                        "role": "assistant",
-                        "content": content_acc
-                    });
+                    let parsed_calls = if active_tools_flag {
+                        let tool_raw = think_filter.take_tool_raw();
+                        extract_tool_calls_from_text(
+                            &mut content_acc,
+                            &tool_raw,
+                            parsed.tools.as_deref(),
+                        )
+                    } else {
+                        Vec::new()
+                    };
+
+                    let mut msg = if !parsed_calls.is_empty() {
+                        g.finish_reason = "tool_calls".to_string();
+                        let tc_json: Vec<Value> = parsed_calls
+                            .iter()
+                            .map(|tc| {
+                                json!({
+                                    "id": tc.id,
+                                    "type": "function",
+                                    "function": {
+                                        "name": tc.name,
+                                        "arguments": tc.arguments
+                                    }
+                                })
+                            })
+                            .collect();
+                        json!({
+                            "role": "assistant",
+                            "content": if content_acc.is_empty() { Value::Null } else { json!(content_acc) },
+                            "tool_calls": tc_json
+                        })
+                    } else {
+                        json!({
+                            "role": "assistant",
+                            "content": content_acc
+                        })
+                    };
                     if think_mode == ThinkMode::Split && !reasoning_acc.is_empty() {
                         msg["reasoning_content"] = json!(reasoning_acc);
                     }
@@ -1943,6 +2741,8 @@ fn handle_completions<B: InferenceBackend>(
         deadline,
         enable_thinking: false,
         max_thinking_tokens: None,
+        constraint: None,
+        has_tools: false,
     };
 
     let mut stop_filter = StopSequenceFilter::new(stop_strings);
@@ -2873,10 +3673,149 @@ mod tests {
         let msgs = vec![ChatMessage {
             role: "user".to_string(),
             content: MessageContent::Text("Solve x+1=2".to_string()),
+            ..Default::default()
         }];
         let p = format_muse_glimmer_chat_with_budget(&msgs, true, Some(128));
         assert!(p.contains("Reasoning strength: 128."));
         let p_hi = format_muse_glimmer_chat_with_budget(&msgs, true, Some(1000));
         assert!(p_hi.contains("Reasoning strength: 512."));
+    }
+
+    #[test]
+    fn test_muse_glimmer_tools_prompt_and_atem_tool_calls_json_and_sse() {
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "get_weather",
+                "description": "Get weather for a city",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "city": {"type": "string"},
+                        "days": {"type": "integer"},
+                        "detailed": {"type": "boolean"}
+                    },
+                    "required": ["city"]
+                }
+            }
+        })];
+        let msgs = vec![
+            ChatMessage {
+                role: "user".to_string(),
+                content: MessageContent::Text("Tokyo weather?".to_string()),
+                ..Default::default()
+            },
+            ChatMessage {
+                role: "assistant".to_string(),
+                content: MessageContent::Null,
+                tool_calls: Some(vec![json!({
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "get_weather", "arguments": "{\"city\":\"Tokyo\",\"days\":3}"}
+                })]),
+                ..Default::default()
+            },
+            ChatMessage {
+                role: "tool".to_string(),
+                tool_call_id: Some("call_1".to_string()),
+                content: MessageContent::Text("{\"temp\":22}".to_string()),
+                ..Default::default()
+            },
+        ];
+        let prompt = format_muse_glimmer_chat_full(&msgs, false, None, Some(&tools), None, None);
+        assert!(prompt.contains("<atem:function_calls>"));
+        assert!(prompt.contains("<|start|>tool get_weather<|message|><tool_output name=\"get_weather\">"));
+        assert!(prompt.ends_with("<|start|>assistant"));
+
+        let cfg = ApiServerConfig {
+            chat_template: ChatTemplateKind::MuseGlimmer,
+            default_enable_thinking: true,
+            default_think_mode: ThinkMode::Split,
+            ..ApiServerConfig::default()
+        };
+        let pieces = vec![
+            " to=self<|message|>Need weather.",
+            "<|eom|><|start|>assistant to=get_weather<|message|>",
+            "<atem:function_calls>\n<atem:invoke name=\"get_weather\">\n",
+            "<atem:parameter name=\"city\">Tokyo</atem:parameter>\n",
+            "<atem:parameter name=\"days\">3</atem:parameter>\n",
+            "<atem:parameter name=\"detailed\">true</atem:parameter>\n",
+            "</atem:invoke>\n</atem:function_calls>",
+        ];
+        let (addr, _) = spawn_mock_server(cfg, MockBackend::new(pieces, 0));
+
+        // JSON mode
+        let (code, _, body) = post_json(
+            &addr,
+            "/v1/chat/completions",
+            &json!({
+                "messages": [{"role": "user", "content": "Weather in Tokyo?"}],
+                "tools": tools
+            }),
+        );
+        assert_eq!(code, 200);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(v["choices"][0]["message"]["reasoning_content"], "Need weather.");
+        assert!(v["choices"][0]["message"]["content"].is_null());
+        let tc = &v["choices"][0]["message"]["tool_calls"][0];
+        assert_eq!(tc["type"], "function");
+        assert_eq!(tc["function"]["name"], "get_weather");
+        let parsed_args: Value =
+            serde_json::from_str(tc["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(parsed_args["city"], "Tokyo");
+        assert_eq!(parsed_args["days"], 3);
+        assert_eq!(parsed_args["detailed"], true);
+
+        // SSE mode
+        let (scode, _, sbody) = post_json(
+            &addr,
+            "/v1/chat/completions",
+            &json!({
+                "messages": [{"role": "user", "content": "Weather in Tokyo?"}],
+                "tools": tools,
+                "stream": true
+            }),
+        );
+        assert_eq!(scode, 200);
+        assert!(sbody.contains("\"tool_calls\""));
+        assert!(sbody.contains("\"finish_reason\":\"tool_calls\""));
+    }
+
+    #[test]
+    fn test_qwen35_tool_calls_and_response_format_validation() {
+        let cfg = ApiServerConfig {
+            chat_template: ChatTemplateKind::Qwen35,
+            default_think_mode: ThinkMode::Split,
+            ..ApiServerConfig::default()
+        };
+        let pieces = vec![
+            "<tool_call>\n{\"name\":\"calc\",\"arguments\":{\"expr\":\"2+2\"}}\n</tool_call>",
+        ];
+        let (addr, _) = spawn_mock_server(cfg, MockBackend::new(pieces, 0));
+
+        let (code, _, body) = post_json(
+            &addr,
+            "/v1/chat/completions",
+            &json!({
+                "messages": [{"role": "user", "content": "2+2?"}],
+                "tools": [{"type": "function", "function": {"name": "calc", "parameters": {"type": "object"}}}]
+            }),
+        );
+        assert_eq!(code, 200);
+        let v: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(v["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "calc");
+
+        // json_schema without schema object -> 400
+        let (bad_code, _, _) = post_json(
+            &addr,
+            "/v1/chat/completions",
+            &json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "response_format": {"type": "json_schema"}
+            }),
+        );
+        assert_eq!(bad_code, 400);
     }
 }

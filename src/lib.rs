@@ -1,3 +1,4 @@
+pub mod constrained;
 pub mod cpu_ref;
 #[cfg(feature = "cuda")]
 pub mod ffi;

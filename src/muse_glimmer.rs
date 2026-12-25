@@ -2955,12 +2955,13 @@ impl MuseGlimmerEngine {
             },
             "mg_v_argmax",
         )?;
-        if b == 1 {
+        if b >= 1 {
+            let last_off = (b - 1) * self.n_vocab;
             check_cuda(
                 unsafe {
                     swar_cuda_memcpy_d2d_async(
                         self.ws.logits.as_mut_ptr() as *mut c_void,
-                        df.logits.as_ptr() as *const c_void,
+                        df.logits.as_ptr().add(last_off) as *const c_void,
                         self.n_vocab * std::mem::size_of::<f32>(),
                     )
                 },

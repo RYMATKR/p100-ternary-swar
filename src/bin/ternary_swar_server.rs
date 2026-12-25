@@ -1,3 +1,4 @@
+use p100_ternary_swar::constrained::{JsonConstraintFsm, VocabByteTable};
 use p100_ternary_swar::ffi::get_device_info;
 use p100_ternary_swar::gguf::GgufFile;
 use p100_ternary_swar::model::Qwen35Engine;
@@ -94,6 +95,7 @@ fn lookup_draft(hist: &[u32], max_draft: usize) -> Vec<u32> {
 struct Qwen35Backend {
     engine: Qwen35Engine,
     tokenizer: BpeTokenizer,
+    vocab_table: VocabByteTable,
     cfg: ApiServerConfig,
     /// 現在 GPU の 48層 GDN 状態 + 16層 KV キャッシュに厳密に格納されているトークン列
     cached_tokens: Vec<u32>,
@@ -109,7 +111,30 @@ impl Qwen35Backend {
         greedy_tok: u32,
         req: &GenerationRequest,
         rng: &mut SamplerRng,
+        fsm_opt: Option<&JsonConstraintFsm>,
+        constraint_active: bool,
+        stop_ids: &[u32],
     ) -> Result<u32, String> {
+        if constraint_active {
+            if let Some(fsm) = fsm_opt {
+                if fsm.is_strictly_done() {
+                    return Ok(stop_ids.first().copied().unwrap_or(self.tokenizer.eos_id));
+                }
+                if req.sampling.is_greedy()
+                    && fsm.is_token_allowed(greedy_tok, &self.vocab_table, stop_ids)
+                {
+                    return Ok(greedy_tok);
+                }
+                self.engine.copy_last_logits(&mut self.logits_buf)?;
+                return Ok(fsm.select_token(
+                    &self.logits_buf,
+                    &self.vocab_table,
+                    stop_ids,
+                    &req.sampling,
+                    rng,
+                ));
+            }
+        }
         if req.sampling.is_greedy() {
             Ok(greedy_tok)
         } else {
@@ -168,6 +193,30 @@ impl InferenceBackend for Qwen35Backend {
         let is_greedy = req.sampling.is_greedy();
         let mut rng = SamplerRng::new(req.sampling.seed);
 
+        let eos_id = self.tokenizer.eos_id;
+        let im_end_id = self.tokenizer.token_to_id.get("<|im_end|>").copied();
+        let eot_id = self.tokenizer.token_to_id.get("<|endoftext|>").copied();
+        let mut stop_ids = vec![eos_id];
+        if let Some(id) = im_end_id {
+            if !stop_ids.contains(&id) {
+                stop_ids.push(id);
+            }
+        }
+        if let Some(id) = eot_id {
+            if !stop_ids.contains(&id) {
+                stop_ids.push(id);
+            }
+        }
+        let is_stop_tok =
+            |tid: u32| -> bool { tid == eos_id || im_end_id == Some(tid) || eot_id == Some(tid) };
+
+        let mut fsm_opt = req
+            .constraint
+            .as_ref()
+            .map(JsonConstraintFsm::from_constraint);
+        let mut constraint_active = fsm_opt.is_some() && !req.enable_thinking;
+        let mut think_tail = String::new();
+
         // 1. マルチターン Prefix KV + 48層 GDN キャッシュ再利用判定
         let t_prefill = Instant::now();
         let cached_prefix_len: usize;
@@ -183,8 +232,16 @@ impl InferenceBackend for Qwen35Backend {
             let greedy = self.engine.forward_prefill(diff, start)?;
             self.cached_tokens.extend_from_slice(diff);
             self.last_next_tok = Some(greedy);
-            next_tok = self.sample_if_needed(greedy, req, &mut rng)?;
+            next_tok = self.sample_if_needed(
+                greedy,
+                req,
+                &mut rng,
+                fsm_opt.as_ref(),
+                constraint_active,
+                &stop_ids,
+            )?;
         } else if is_greedy
+            && fsm_opt.is_none()
             && !self.cached_tokens.is_empty()
             && prompt_tokens.as_slice() == self.cached_tokens.as_slice()
             && self.last_next_tok.is_some()
@@ -199,13 +256,20 @@ impl InferenceBackend for Qwen35Backend {
             let greedy = self.engine.forward_prefill(prompt_tokens, 0)?;
             self.cached_tokens.extend_from_slice(prompt_tokens);
             self.last_next_tok = Some(greedy);
-            next_tok = self.sample_if_needed(greedy, req, &mut rng)?;
+            next_tok = self.sample_if_needed(
+                greedy,
+                req,
+                &mut rng,
+                fsm_opt.as_ref(),
+                constraint_active,
+                &stop_ids,
+            )?;
         }
         let prefill_s = t_prefill.elapsed().as_secs_f64();
 
         // 2. Decode ループ
-        //    - greedy (temperature == 0): 既存最速の Batch=1 CUDA Graph / Prompt Lookup / Confidence-Gated EAGLE
-        //    - sampled (temperature > 0): Batch=1 CUDA Graph + ホスト FP32 temperature/top_p サンプリング
+        //    - greedy (temperature == 0) かつ制約なし: 既存最速の Batch=1 CUDA Graph / Prompt Lookup / Confidence-Gated EAGLE
+        //    - sampled (temperature > 0) または制約デコード: Batch=1 + ホスト FP32 マスク/サンプリング
         let t_decode = Instant::now();
         let mut pos = prompt_tokens.len();
         let mut generated = 0usize;
@@ -214,14 +278,8 @@ impl InferenceBackend for Qwen35Backend {
         let mut timed_out = false;
         let mut stop_requested = false;
 
-        let eos_id = self.tokenizer.eos_id;
-        let im_end_id = self.tokenizer.token_to_id.get("<|im_end|>").copied();
-        let eot_id = self.tokenizer.token_to_id.get("<|endoftext|>").copied();
-        let is_stop_tok =
-            |tid: u32| -> bool { tid == eos_id || im_end_id == Some(tid) || eot_id == Some(tid) };
-
-        let use_spec = is_greedy && self.cfg.speculative && self.cfg.planes == 3;
-        let use_eagle = is_greedy && self.cfg.eagle_enabled;
+        let use_spec = is_greedy && fsm_opt.is_none() && self.cfg.speculative && self.cfg.planes == 3;
+        let use_eagle = is_greedy && fsm_opt.is_none() && self.cfg.eagle_enabled;
         let eagle_thresh = self.cfg.eagle_thresh;
 
         let mut history: Vec<u32> = prompt_tokens.to_vec();
@@ -339,14 +397,51 @@ impl InferenceBackend for Qwen35Backend {
                     &mut stop_requested,
                 );
                 generated += 1;
+                if constraint_active {
+                    if let Some(ref mut fsm) = fsm_opt {
+                        let idx = next_tok as usize;
+                        if idx < self.vocab_table.token_bytes.len() {
+                            fsm.push_bytes(&self.vocab_table.token_bytes[idx]);
+                        }
+                    }
+                } else if fsm_opt.is_some() {
+                    let bytes = self.tokenizer.decode_token_bytes(next_tok);
+                    think_tail.push_str(&String::from_utf8_lossy(&bytes));
+                    if think_tail.contains("</think>") {
+                        constraint_active = true;
+                        think_tail.clear();
+                    } else if think_tail.len() > 32 {
+                        let drain_n = think_tail.len() - 16;
+                        let mut cut = drain_n;
+                        while cut < think_tail.len() && !think_tail.is_char_boundary(cut) {
+                            cut += 1;
+                        }
+                        think_tail.drain(..cut);
+                    }
+                }
                 if should_stop || generated >= req.max_tokens || pos >= max_ctx {
                     break;
+                }
+                if constraint_active {
+                    if let Some(ref fsm) = fsm_opt {
+                        if fsm.is_strictly_done() {
+                            finish_reason = "stop".to_string();
+                            break;
+                        }
+                    }
                 }
                 let fed_tok = next_tok;
                 let greedy = self.engine.forward_token(fed_tok, pos)?;
                 self.cached_tokens.push(fed_tok);
                 self.last_next_tok = Some(greedy);
-                next_tok = self.sample_if_needed(greedy, req, &mut rng)?;
+                next_tok = self.sample_if_needed(
+                    greedy,
+                    req,
+                    &mut rng,
+                    fsm_opt.as_ref(),
+                    constraint_active,
+                    &stop_ids,
+                )?;
                 pos += 1;
             }
         }
@@ -374,6 +469,7 @@ impl InferenceBackend for Qwen35Backend {
 struct MuseGlimmerBackend {
     engine: MuseGlimmerEngine,
     tokenizer: BpeTokenizer,
+    vocab_table: VocabByteTable,
     cfg: ApiServerConfig,
     dflash_block: usize,
     dflash_verify: usize,
@@ -388,7 +484,30 @@ impl MuseGlimmerBackend {
         greedy_tok: u32,
         req: &GenerationRequest,
         rng: &mut SamplerRng,
+        fsm_opt: Option<&JsonConstraintFsm>,
+        constraint_active: bool,
+        stop_ids: &[u32],
     ) -> Result<u32, String> {
+        if constraint_active {
+            if let Some(fsm) = fsm_opt {
+                if fsm.is_strictly_done() {
+                    return Ok(stop_ids.first().copied().unwrap_or(self.tokenizer.eos_id));
+                }
+                if req.sampling.is_greedy()
+                    && fsm.is_token_allowed(greedy_tok, &self.vocab_table, stop_ids)
+                {
+                    return Ok(greedy_tok);
+                }
+                self.engine.copy_last_logits(&mut self.logits_buf)?;
+                return Ok(fsm.select_token(
+                    &self.logits_buf,
+                    &self.vocab_table,
+                    stop_ids,
+                    &req.sampling,
+                    rng,
+                ));
+            }
+        }
         if req.sampling.is_greedy() {
             Ok(greedy_tok)
         } else {
@@ -428,6 +547,33 @@ impl InferenceBackend for MuseGlimmerBackend {
         let is_greedy = req.sampling.is_greedy();
         let mut rng = SamplerRng::new(req.sampling.seed);
 
+        let eos_id = self.tokenizer.eos_id;
+        let eot_id = self.tokenizer.token_to_id.get("<|eot|>").copied();
+        let end_text_id = self.tokenizer.token_to_id.get("<|end_of_text|>").copied();
+        let eom_id = self.tokenizer.token_to_id.get("<|eom|>").copied();
+        let msg_id = self.tokenizer.token_to_id.get("<|message|>").copied();
+        let mut stop_ids = Vec::with_capacity(3);
+        if let Some(id) = eot_id {
+            stop_ids.push(id);
+        }
+        if !stop_ids.contains(&eos_id) {
+            stop_ids.push(eos_id);
+        }
+        if let Some(id) = end_text_id {
+            if !stop_ids.contains(&id) {
+                stop_ids.push(id);
+            }
+        }
+        let is_stop_tok = |tid: u32| -> bool {
+            tid == eos_id || eot_id == Some(tid) || end_text_id == Some(tid)
+        };
+
+        let mut fsm_opt = req
+            .constraint
+            .as_ref()
+            .map(JsonConstraintFsm::from_constraint);
+        let mut constraint_active = fsm_opt.is_some() && !req.enable_thinking;
+
         let t_prefill = Instant::now();
         let cached_prefix_len: usize;
         let mut next_tok: u32;
@@ -442,8 +588,16 @@ impl InferenceBackend for MuseGlimmerBackend {
             let greedy = self.engine.forward_prefill(diff, start)?;
             self.cached_tokens.extend_from_slice(diff);
             self.last_next_tok = Some(greedy);
-            next_tok = self.sample_if_needed(greedy, req, &mut rng)?;
+            next_tok = self.sample_if_needed(
+                greedy,
+                req,
+                &mut rng,
+                fsm_opt.as_ref(),
+                constraint_active,
+                &stop_ids,
+            )?;
         } else if is_greedy
+            && fsm_opt.is_none()
             && !self.cached_tokens.is_empty()
             && prompt_tokens.as_slice() == self.cached_tokens.as_slice()
             && self.last_next_tok.is_some()
@@ -458,7 +612,14 @@ impl InferenceBackend for MuseGlimmerBackend {
             let greedy = self.engine.forward_prefill(prompt_tokens, 0)?;
             self.cached_tokens.extend_from_slice(prompt_tokens);
             self.last_next_tok = Some(greedy);
-            next_tok = self.sample_if_needed(greedy, req, &mut rng)?;
+            next_tok = self.sample_if_needed(
+                greedy,
+                req,
+                &mut rng,
+                fsm_opt.as_ref(),
+                constraint_active,
+                &stop_ids,
+            )?;
         }
         let prefill_s = t_prefill.elapsed().as_secs_f64();
 
@@ -470,35 +631,33 @@ impl InferenceBackend for MuseGlimmerBackend {
         let mut timed_out = false;
         let mut stop_requested = false;
 
-        let eos_id = self.tokenizer.eos_id;
-        let eot_id = self.tokenizer.token_to_id.get("<|eot|>").copied();
-        let end_text_id = self.tokenizer.token_to_id.get("<|end_of_text|>").copied();
-        let eom_id = self.tokenizer.token_to_id.get("<|eom|>").copied();
-        let msg_id = self.tokenizer.token_to_id.get("<|message|>").copied();
-        let is_stop_tok = |tid: u32| -> bool {
-            tid == eos_id || eot_id == Some(tid) || end_text_id == Some(tid)
-        };
-
-        // 思考予算 (max_thinking_tokens): to=self の生成が上限に達したら強制的に to=user へ遷移!
+        // 思考予算 (max_thinking_tokens) & 制約デコード開始検出:
+        // to=self の生成が上限に達したら強制的に to=user へ遷移し、to=user<|message|> 到達で制約デコードを有効化!
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum MgThinkPhase {
             Detect,
             InSelf,
-            Done,
+            WaitUserHeader,
+            InUser,
         }
         let think_budget = if req.enable_thinking {
             req.max_thinking_tokens
         } else {
             None
         };
-        let mut think_phase = if think_budget.is_some() {
+        let track_phases = think_budget.is_some() || (fsm_opt.is_some() && req.enable_thinking);
+        let mut think_phase = if track_phases {
             MgThinkPhase::Detect
         } else {
-            MgThinkPhase::Done
+            MgThinkPhase::InUser
         };
         let mut think_header_buf = String::new();
         let mut think_tok_count = 0usize;
-        let trans_str = "<|eom|><|start|>assistant to=user<|message|>";
+        let trans_str = if req.has_tools {
+            "<|eom|><|start|>assistant"
+        } else {
+            "<|eom|><|start|>assistant to=user<|message|>"
+        };
         let trans_toks = if think_budget.is_some() {
             self.tokenizer.encode(trans_str)
         } else {
@@ -510,7 +669,7 @@ impl InferenceBackend for MuseGlimmerBackend {
                                  hdr: &mut String,
                                  cnt: &mut usize| {
             match *phase {
-                MgThinkPhase::Done => {}
+                MgThinkPhase::InUser => {}
                 MgThinkPhase::Detect => {
                     let bytes = tokenizer.decode_token_bytes(tid);
                     let piece = String::from_utf8_lossy(&bytes);
@@ -519,23 +678,42 @@ impl InferenceBackend for MuseGlimmerBackend {
                         if hdr.contains("to=self") {
                             *phase = MgThinkPhase::InSelf;
                         } else {
-                            *phase = MgThinkPhase::Done;
+                            *phase = MgThinkPhase::InUser;
                         }
+                        hdr.clear();
                     } else if hdr.len() > 64 {
-                        *phase = MgThinkPhase::Done;
+                        *phase = MgThinkPhase::InUser;
+                        hdr.clear();
                     }
                 }
                 MgThinkPhase::InSelf => {
                     if eom_id == Some(tid) {
-                        *phase = MgThinkPhase::Done;
+                        *phase = MgThinkPhase::WaitUserHeader;
+                        hdr.clear();
                     } else {
                         *cnt += 1;
+                    }
+                }
+                MgThinkPhase::WaitUserHeader => {
+                    let bytes = tokenizer.decode_token_bytes(tid);
+                    let piece = String::from_utf8_lossy(&bytes);
+                    hdr.push_str(&piece);
+                    if msg_id == Some(tid) || hdr.contains("<|message|>") {
+                        if hdr.contains("to=self") {
+                            *phase = MgThinkPhase::InSelf;
+                        } else {
+                            *phase = MgThinkPhase::InUser;
+                        }
+                        hdr.clear();
+                    } else if hdr.len() > 96 {
+                        *phase = MgThinkPhase::InUser;
+                        hdr.clear();
                     }
                 }
             }
         };
 
-        let use_dflash2 = is_greedy && self.engine.has_dflash2();
+        let use_dflash2 = is_greedy && fsm_opt.is_none() && self.engine.has_dflash2();
         let mut ngram_cooldown = 0usize;
 
         if use_dflash2 {
@@ -591,7 +769,7 @@ impl InferenceBackend for MuseGlimmerBackend {
                         pos += feed_seq.len();
                         self.last_next_tok = Some(after_greedy);
                         next_tok = after_greedy;
-                        think_phase = MgThinkPhase::Done;
+                        think_phase = MgThinkPhase::InUser;
                         let tail = utf8_buf.flush_remaining();
                         if !tail.is_empty() && !on_piece(&tail) {
                             stop_requested = true;
@@ -724,6 +902,7 @@ impl InferenceBackend for MuseGlimmerBackend {
                     &mut stop_requested,
                 );
                 generated += 1;
+                let was_in_user = think_phase == MgThinkPhase::InUser;
                 observe_think_tok(
                     &self.tokenizer,
                     next_tok,
@@ -731,8 +910,26 @@ impl InferenceBackend for MuseGlimmerBackend {
                     &mut think_header_buf,
                     &mut think_tok_count,
                 );
+                if constraint_active && was_in_user {
+                    if let Some(ref mut fsm) = fsm_opt {
+                        let idx = next_tok as usize;
+                        if idx < self.vocab_table.token_bytes.len() {
+                            fsm.push_bytes(&self.vocab_table.token_bytes[idx]);
+                        }
+                    }
+                } else if fsm_opt.is_some() && !was_in_user && think_phase == MgThinkPhase::InUser {
+                    constraint_active = true;
+                }
                 if should_stop || generated >= req.max_tokens || pos >= max_ctx {
                     break;
+                }
+                if constraint_active {
+                    if let Some(ref fsm) = fsm_opt {
+                        if fsm.is_strictly_done() {
+                            finish_reason = "stop".to_string();
+                            break;
+                        }
+                    }
                 }
 
                 if let Some(budget) = think_budget {
@@ -754,8 +951,18 @@ impl InferenceBackend for MuseGlimmerBackend {
                         self.cached_tokens.extend_from_slice(&feed_seq);
                         pos += feed_seq.len();
                         self.last_next_tok = Some(after_greedy);
-                        next_tok = self.sample_if_needed(after_greedy, req, &mut rng)?;
-                        think_phase = MgThinkPhase::Done;
+                        think_phase = MgThinkPhase::InUser;
+                        if fsm_opt.is_some() {
+                            constraint_active = true;
+                        }
+                        next_tok = self.sample_if_needed(
+                            after_greedy,
+                            req,
+                            &mut rng,
+                            fsm_opt.as_ref(),
+                            constraint_active,
+                            &stop_ids,
+                        )?;
                         let tail = utf8_buf.flush_remaining();
                         if !tail.is_empty() && !on_piece(&tail) {
                             stop_requested = true;
@@ -779,7 +986,14 @@ impl InferenceBackend for MuseGlimmerBackend {
                 };
                 self.cached_tokens.push(fed_tok);
                 self.last_next_tok = Some(greedy);
-                next_tok = self.sample_if_needed(greedy, req, &mut rng)?;
+                next_tok = self.sample_if_needed(
+                    greedy,
+                    req,
+                    &mut rng,
+                    fsm_opt.as_ref(),
+                    constraint_active,
+                    &stop_ids,
+                )?;
                 pos += 1;
             }
         }
@@ -1018,9 +1232,11 @@ fn main() {
             api_cfg.max_queue
         );
 
+        let vocab_table = VocabByteTable::from_tokenizer(&tokenizer);
         let backend = MuseGlimmerBackend {
             engine,
             tokenizer,
+            vocab_table,
             cfg: api_cfg.clone(),
             dflash_block: opts.dflash_block,
             dflash_verify: opts.dflash_verify,
@@ -1062,9 +1278,11 @@ fn main() {
         opts.api_cfg.request_timeout_secs
     );
 
+    let vocab_table = VocabByteTable::from_tokenizer(&tokenizer);
     let backend = Qwen35Backend {
         engine,
         tokenizer,
+        vocab_table,
         cfg: opts.api_cfg.clone(),
         cached_tokens: Vec::new(),
         last_next_tok: None,
