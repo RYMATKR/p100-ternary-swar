@@ -31,6 +31,35 @@ struct CliOptions {
 // 3段階 Adaptive Prompt Lookup (bonsai_cli と同一)
 // ---------------------------------------------------------------------------
 
+/// `cached_tokens` + 未プッシュの `next_tok` を末尾として N-gram (4-gram / 3-gram) 一致を検索
+fn lookup_draft_with_next(cached: &[u32], next_tok: u32, max_draft: usize) -> Vec<u32> {
+    let len = cached.len();
+    if len < 4 || max_draft == 0 {
+        return Vec::new();
+    }
+    for &(n, cap) in &[(4usize, max_draft), (3usize, max_draft.min(2))] {
+        if len < n + 1 {
+            continue;
+        }
+        // パターン末尾は next_tok、先頭 n-1 個は cached[len-(n-1)..len]
+        let prefix = &cached[len - (n - 1)..len];
+        let mut i = len - n;
+        loop {
+            if &cached[i..i + (n - 1)] == prefix && cached[i + (n - 1)] == next_tok {
+                let start = i + n;
+                let avail = len.saturating_sub(start).min(max_draft).min(cap);
+                if avail > 0 {
+                    return cached[start..start + avail].to_vec();
+                }
+            }
+            if i == 0 {
+                break;
+            }
+            i -= 1;
+        }
+    }
+    Vec::new()
+}
 fn lookup_draft(hist: &[u32], max_draft: usize) -> Vec<u32> {
     let len = hist.len();
     if len < 4 || max_draft == 0 {
@@ -444,11 +473,70 @@ impl InferenceBackend for MuseGlimmerBackend {
         let eos_id = self.tokenizer.eos_id;
         let eot_id = self.tokenizer.token_to_id.get("<|eot|>").copied();
         let end_text_id = self.tokenizer.token_to_id.get("<|end_of_text|>").copied();
+        let eom_id = self.tokenizer.token_to_id.get("<|eom|>").copied();
+        let msg_id = self.tokenizer.token_to_id.get("<|message|>").copied();
         let is_stop_tok = |tid: u32| -> bool {
             tid == eos_id || eot_id == Some(tid) || end_text_id == Some(tid)
         };
 
+        // 思考予算 (max_thinking_tokens): to=self の生成が上限に達したら強制的に to=user へ遷移!
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum MgThinkPhase {
+            Detect,
+            InSelf,
+            Done,
+        }
+        let think_budget = if req.enable_thinking {
+            req.max_thinking_tokens
+        } else {
+            None
+        };
+        let mut think_phase = if think_budget.is_some() {
+            MgThinkPhase::Detect
+        } else {
+            MgThinkPhase::Done
+        };
+        let mut think_header_buf = String::new();
+        let mut think_tok_count = 0usize;
+        let trans_str = "<|eom|><|start|>assistant to=user<|message|>";
+        let trans_toks = if think_budget.is_some() {
+            self.tokenizer.encode(trans_str)
+        } else {
+            Vec::new()
+        };
+        let observe_think_tok = |tokenizer: &BpeTokenizer,
+                                 tid: u32,
+                                 phase: &mut MgThinkPhase,
+                                 hdr: &mut String,
+                                 cnt: &mut usize| {
+            match *phase {
+                MgThinkPhase::Done => {}
+                MgThinkPhase::Detect => {
+                    let bytes = tokenizer.decode_token_bytes(tid);
+                    let piece = String::from_utf8_lossy(&bytes);
+                    hdr.push_str(&piece);
+                    if msg_id == Some(tid) || hdr.contains("<|message|>") {
+                        if hdr.contains("to=self") {
+                            *phase = MgThinkPhase::InSelf;
+                        } else {
+                            *phase = MgThinkPhase::Done;
+                        }
+                    } else if hdr.len() > 64 {
+                        *phase = MgThinkPhase::Done;
+                    }
+                }
+                MgThinkPhase::InSelf => {
+                    if eom_id == Some(tid) {
+                        *phase = MgThinkPhase::Done;
+                    } else {
+                        *cnt += 1;
+                    }
+                }
+            }
+        };
+
         let use_dflash2 = is_greedy && self.engine.has_dflash2();
+        let mut ngram_cooldown = 0usize;
 
         if use_dflash2 {
             while generated < req.max_tokens && pos < max_ctx {
@@ -471,11 +559,58 @@ impl InferenceBackend for MuseGlimmerBackend {
                     &mut stop_requested,
                 );
                 generated += 1;
+                observe_think_tok(
+                    &self.tokenizer,
+                    next_tok,
+                    &mut think_phase,
+                    &mut think_header_buf,
+                    &mut think_tok_count,
+                );
                 if should_stop || generated >= req.max_tokens || pos >= max_ctx {
                     break;
                 }
 
-                let rem = (req.max_tokens - generated).min(max_ctx - pos - 1);
+                // 思考予算ハード強制切替: 現在の next_tok + 遷移トークン列を一括検証コミットして本文生成へ!
+                if let Some(budget) = think_budget {
+                    if think_phase == MgThinkPhase::InSelf
+                        && think_tok_count >= budget
+                        && !trans_toks.is_empty()
+                        && pos + 1 + trans_toks.len() < max_ctx
+                    {
+                        let mut feed_seq = Vec::with_capacity(1 + trans_toks.len());
+                        feed_seq.push(next_tok);
+                        feed_seq.extend_from_slice(&trans_toks);
+                        let after_greedy = if feed_seq.len() <= 16 {
+                            let preds = self.engine.forward_verify_batch(&feed_seq, pos)?;
+                            self.engine.dflash2_commit_verified_context(feed_seq.len(), pos)?;
+                            *preds.last().unwrap()
+                        } else {
+                            self.engine.forward_prefill(&feed_seq, pos)?
+                        };
+                        self.cached_tokens.extend_from_slice(&feed_seq);
+                        pos += feed_seq.len();
+                        self.last_next_tok = Some(after_greedy);
+                        next_tok = after_greedy;
+                        think_phase = MgThinkPhase::Done;
+                        let tail = utf8_buf.flush_remaining();
+                        if !tail.is_empty() && !on_piece(&tail) {
+                            stop_requested = true;
+                            break;
+                        }
+                        if !on_piece(trans_str) {
+                            stop_requested = true;
+                            break;
+                        }
+                        continue;
+                    }
+                }
+
+                let mut rem = (req.max_tokens - generated).min(max_ctx - pos - 1);
+                if let Some(budget) = think_budget {
+                    if think_phase == MgThinkPhase::InSelf {
+                        rem = rem.min(budget.saturating_sub(think_tok_count));
+                    }
+                }
                 let k_draft = rem
                     .min(self.dflash_verify)
                     .min(self.dflash_block.saturating_sub(1));
@@ -490,12 +625,34 @@ impl InferenceBackend for MuseGlimmerBackend {
                     continue;
                 }
 
-                let draft = self.engine.dflash2_draft_tokens(
-                    next_tok,
-                    pos,
-                    self.dflash_block,
-                    k_draft,
-                )?;
+                // ハイブリッド投機: 0.01ms N-gram Prompt Lookup を先に試行し、一致時は DFlash-2 (10ms) をスキップ!
+                let (draft, from_ngram) = if ngram_cooldown == 0 {
+                    let ng = lookup_draft_with_next(&self.cached_tokens, next_tok, k_draft);
+                    if !ng.is_empty() {
+                        (ng, true)
+                    } else {
+                        (
+                            self.engine.dflash2_draft_tokens(
+                                next_tok,
+                                pos,
+                                self.dflash_block,
+                                k_draft,
+                            )?,
+                            false,
+                        )
+                    }
+                } else {
+                    ngram_cooldown -= 1;
+                    (
+                        self.engine.dflash2_draft_tokens(
+                            next_tok,
+                            pos,
+                            self.dflash_block,
+                            k_draft,
+                        )?,
+                        false,
+                    )
+                };
                 let mut verify_toks = Vec::with_capacity(1 + draft.len());
                 verify_toks.push(next_tok);
                 verify_toks.extend_from_slice(&draft);
@@ -504,6 +661,9 @@ impl InferenceBackend for MuseGlimmerBackend {
                 let mut matched = 0usize;
                 while matched < draft.len() && preds[matched] == draft[matched] {
                     matched += 1;
+                }
+                if from_ngram && matched == 0 {
+                    ngram_cooldown = 2;
                 }
                 let n_accept = matched + 1;
                 self.engine.dflash2_commit_verified_context(n_accept, pos)?;
@@ -526,6 +686,13 @@ impl InferenceBackend for MuseGlimmerBackend {
                         &mut stop_requested,
                     );
                     generated += 1;
+                    observe_think_tok(
+                        &self.tokenizer,
+                        acc_tok,
+                        &mut think_phase,
+                        &mut think_header_buf,
+                        &mut think_tok_count,
+                    );
                     if stop_now || generated >= req.max_tokens {
                         hit_stop = true;
                         break;
@@ -557,9 +724,51 @@ impl InferenceBackend for MuseGlimmerBackend {
                     &mut stop_requested,
                 );
                 generated += 1;
+                observe_think_tok(
+                    &self.tokenizer,
+                    next_tok,
+                    &mut think_phase,
+                    &mut think_header_buf,
+                    &mut think_tok_count,
+                );
                 if should_stop || generated >= req.max_tokens || pos >= max_ctx {
                     break;
                 }
+
+                if let Some(budget) = think_budget {
+                    if think_phase == MgThinkPhase::InSelf
+                        && think_tok_count >= budget
+                        && !trans_toks.is_empty()
+                        && pos + 1 + trans_toks.len() < max_ctx
+                    {
+                        let mut feed_seq = Vec::with_capacity(1 + trans_toks.len());
+                        feed_seq.push(next_tok);
+                        feed_seq.extend_from_slice(&trans_toks);
+                        let after_greedy = if self.engine.has_dflash2() && feed_seq.len() <= 16 {
+                            let preds = self.engine.forward_verify_batch(&feed_seq, pos)?;
+                            self.engine.dflash2_commit_verified_context(feed_seq.len(), pos)?;
+                            *preds.last().unwrap()
+                        } else {
+                            self.engine.forward_prefill(&feed_seq, pos)?
+                        };
+                        self.cached_tokens.extend_from_slice(&feed_seq);
+                        pos += feed_seq.len();
+                        self.last_next_tok = Some(after_greedy);
+                        next_tok = self.sample_if_needed(after_greedy, req, &mut rng)?;
+                        think_phase = MgThinkPhase::Done;
+                        let tail = utf8_buf.flush_remaining();
+                        if !tail.is_empty() && !on_piece(&tail) {
+                            stop_requested = true;
+                            break;
+                        }
+                        if !on_piece(trans_str) {
+                            stop_requested = true;
+                            break;
+                        }
+                        continue;
+                    }
+                }
+
                 let fed_tok = next_tok;
                 let greedy = if self.engine.has_dflash2() {
                     let p = self.engine.forward_verify_batch(&[fed_tok], pos)?;
@@ -694,6 +903,11 @@ fn parse_args() -> Option<CliOptions> {
                 }
                 i += 2;
             }
+            "--max-thinking-tokens" if i + 1 < args.len() => {
+                let v: usize = args[i + 1].parse().unwrap_or(0);
+                opts.api_cfg.default_max_thinking_tokens = if v > 0 { Some(v) } else { None };
+                i += 2;
+            }
             "--max-queue" if i + 1 < args.len() => {
                 opts.api_cfg.max_queue = args[i + 1].parse().unwrap_or(8);
                 i += 2;
@@ -723,6 +937,7 @@ fn parse_args() -> Option<CliOptions> {
                        --no-graph               Disable CUDA Graph\n\
                        --enable-thinking        Enable <think> generation by default (default: false)\n\
                        --think-mode <MODE>      <think> handling: passthrough (default) | split | strip\n\
+                       --max-thinking-tokens <N> Default hard cap on thinking tokens (0=unlimited)\n\
                        --max-queue <N>          Max queued requests before HTTP 429 (default: 8)\n\
                        --queue-timeout <SEC>    Queue wait timeout before HTTP 503 (default: 60)\n\
                        --request-timeout <SEC>  Max inference duration per request, 0=unlimited (default: 300)"

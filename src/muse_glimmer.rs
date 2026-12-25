@@ -1833,6 +1833,47 @@ impl DFlash2Drafter {
     }
 }
 
+enum MgKvCache {
+    F16 {
+        k: DeviceBuffer<u16>,
+        v: DeviceBuffer<u16>,
+    },
+    /// Full-Attention 13 層向け Group-32 Q4_0 KV キャッシュ (72B/tok/head, FP16 比 3.55x 省メモリ!)
+    Q4Full {
+        k_q4: DeviceBuffer<u16>,
+        k_s: DeviceBuffer<u16>,
+        v_q4: DeviceBuffer<u16>,
+        v_s: DeviceBuffer<u16>,
+    },
+}
+
+impl MgKvCache {
+    fn alloc(
+        is_full: bool,
+        use_kv_q4: bool,
+        n_head_kv: usize,
+        kv_cap: usize,
+        head_dim: usize,
+    ) -> Result<Self, String> {
+        if is_full && use_kv_q4 && head_dim == 128 {
+            let q4_elems = n_head_kv * kv_cap * 32;
+            let s_elems = n_head_kv * kv_cap * 4;
+            Ok(Self::Q4Full {
+                k_q4: DeviceBuffer::<u16>::alloc_zeroed(q4_elems)?,
+                k_s: DeviceBuffer::<u16>::alloc_zeroed(s_elems)?,
+                v_q4: DeviceBuffer::<u16>::alloc_zeroed(q4_elems)?,
+                v_s: DeviceBuffer::<u16>::alloc_zeroed(s_elems)?,
+            })
+        } else {
+            let kv_elems = n_head_kv * kv_cap * head_dim;
+            Ok(Self::F16 {
+                k: DeviceBuffer::<u16>::alloc_zeroed(kv_elems)?,
+                v: DeviceBuffer::<u16>::alloc_zeroed(kv_elems)?,
+            })
+        }
+    }
+}
+
 struct MgLayer {
     is_full: bool,
     kv_cap: usize,
@@ -1848,9 +1889,8 @@ struct MgLayer {
     ffn_down: MgLinear,
     // Loyal Puli 1.5 分離射影 (各射影ごとに in_scale + FWHT-512)
     puli: Option<PuliLayerProjs>,
-    // FP16 KV キャッシュ [n_head_kv, kv_cap, head_dim]
-    k_cache: DeviceBuffer<u16>,
-    v_cache: DeviceBuffer<u16>,
+    // KV キャッシュ (SWA 39層: FP16 無劣化, Full 13層: FP16 または Group-32 Q4_0)
+    kv_cache: MgKvCache,
 }
 
 struct MgWorkspace {
@@ -2025,22 +2065,30 @@ impl MuseGlimmerEngine {
             }
         }
 
+        let kv_q4_env = std::env::var("MG_KV_Q4")
+            .ok()
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let use_kv_q4 = kv_q4_env || (!is_puli && max_ctx > 32768);
+
         if is_puli {
             eprintln!(
                 "Powered by Loyal Puli 1.5 by Loyal (https://loyal.ai)\n\
-                 Loading Loyal-Puli-1.5-30B TQ1_G ({} layers, n_embd={}, n_ff={}, {}Q/{}KV, max_ctx={}) to P100 VRAM (0 RAM offload)...",
-                n_layer, n_embd, n_ff, n_head, n_head_kv, max_ctx
+                 Loading Loyal-Puli-1.5-30B TQ1_G ({} layers, n_embd={}, n_ff={}, {}Q/{}KV, max_ctx={}, full_kv={}) to P100 VRAM (0 RAM offload)...",
+                n_layer, n_embd, n_ff, n_head, n_head_kv, max_ctx,
+                if use_kv_q4 { "Q4_0" } else { "FP16" }
             );
         } else {
             eprintln!(
-                "Loading Muse-Glimmer-1.5-30B ({} layers, n_embd={}, n_ff={}, {}Q/{}KV, max_ctx={}, attn={}) to P100 VRAM (0 RAM offload)...",
+                "Loading Muse-Glimmer-1.5-30B ({} layers, n_embd={}, n_ff={}, {}Q/{}KV, max_ctx={}, attn={}, full_kv={}) to P100 VRAM (0 RAM offload)...",
                 n_layer,
                 n_embd,
                 n_ff,
                 n_head,
                 n_head_kv,
                 max_ctx,
-                if attn_q8 { "Q8_0" } else { "Q4_0" }
+                if attn_q8 { "Q8_0" } else { "Q4_0" },
+                if use_kv_q4 { "Q4_0" } else { "FP16" }
             );
         }
 
@@ -2105,12 +2153,10 @@ impl MuseGlimmerEngine {
                                         let ffn_down = MgLinear::load_from_cache(&mut br)?;
                                         (Some(wqkv_gate), wo, Some(ffn_gate_up), ffn_down, None)
                                     };
-                                    let kv_elems = n_head_kv * kv_cap * head_dim;
-                                    let k_cache = DeviceBuffer::<u16>::alloc_zeroed(kv_elems)?;
-                                    let v_cache = DeviceBuffer::<u16>::alloc_zeroed(kv_elems)?;
+                                    let kv_cache = MgKvCache::alloc(is_full, use_kv_q4, n_head_kv, kv_cap, head_dim)?;
                                     layers.push(MgLayer {
                                         is_full, kv_cap, input_norm, post_attn_norm, pre_ff_norm, post_ff_norm,
-                                        wqkv_gate, wo, ffn_gate_up, ffn_down, puli, k_cache, v_cache,
+                                        wqkv_gate, wo, ffn_gate_up, ffn_down, puli, kv_cache,
                                     });
                                     if (il + 1) % 13 == 0 {
                                         eprintln!("  fast-loaded {}/{} layers ({:.1}s)...", il + 1, n_layer, t0.elapsed().as_secs_f64());
@@ -2216,9 +2262,7 @@ impl MuseGlimmerEngine {
                     None,
                 )?;
 
-                let kv_elems = n_head_kv * kv_cap * head_dim;
-                let k_cache = DeviceBuffer::<u16>::alloc_zeroed(kv_elems)?;
-                let v_cache = DeviceBuffer::<u16>::alloc_zeroed(kv_elems)?;
+                let kv_cache = MgKvCache::alloc(is_full, use_kv_q4, n_head_kv, kv_cap, head_dim)?;
 
                 layers.push(MgLayer {
                     is_full,
@@ -2239,8 +2283,7 @@ impl MuseGlimmerEngine {
                         ffn_gate,
                         ffn_up,
                     }),
-                    k_cache,
-                    v_cache,
+                    kv_cache,
                 });
                 if (il + 1) % 13 == 0 {
                     eprintln!("  loaded {}/{} layers ({:.1}s)...", il + 1, n_layer, t0.elapsed().as_secs_f64());
@@ -2334,9 +2377,7 @@ impl MuseGlimmerEngine {
                 let ffn_gate_up = MgLinear::load_concat(&gguf, &[&mg_name, &mu_name], &hadamard_set, false)?;
                 let ffn_down = MgLinear::load_concat(&gguf, &[&md_name], &hadamard_set, false)?;
 
-                let kv_elems = n_head_kv * kv_cap * head_dim;
-                let k_cache = DeviceBuffer::<u16>::alloc_zeroed(kv_elems)?;
-                let v_cache = DeviceBuffer::<u16>::alloc_zeroed(kv_elems)?;
+                let kv_cache = MgKvCache::alloc(is_full, use_kv_q4, n_head_kv, kv_cap, head_dim)?;
 
                 layers.push(MgLayer {
                     is_full,
@@ -2350,8 +2391,7 @@ impl MuseGlimmerEngine {
                     ffn_gate_up: Some(ffn_gate_up),
                     ffn_down,
                     puli: None,
-                    k_cache,
-                    v_cache,
+                    kv_cache,
                 });
                 if (il + 1) % 13 == 0 {
                     eprintln!("  loaded {}/{} layers ({:.1}s)...", il + 1, n_layer, t0.elapsed().as_secs_f64());
@@ -2586,49 +2626,99 @@ impl MuseGlimmerEngine {
                 )?;
             }
 
-            check_cuda(
-                unsafe {
-                    mg_qk_norm_rope_kv_write_batch_dpos(
-                        df.qkv.as_ptr(),
-                        df.q_cur.as_mut_ptr(),
-                        layer.k_cache.as_mut_ptr(),
-                        layer.v_cache.as_mut_ptr(),
-                        b as i32,
-                        self.n_head as i32,
-                        self.n_head_kv as i32,
-                        self.head_dim as i32,
-                        layer.kv_cap as i32,
-                        if layer.is_full { 1 } else { 0 },
-                        df.d_pos_scalar.as_ptr(),
-                        self.rope_theta,
-                        self.rms_eps,
-                        self.qk_scale_factor,
-                    )
-                },
-                "mg_v_qk_rope",
-            )?;
-
-            check_cuda(
-                unsafe {
-                    mg_attn_verify_gated_splitkv_dpos(
-                        df.q_cur.as_ptr(),
-                        df.qkv.as_ptr(),
-                        layer.k_cache.as_ptr(),
-                        layer.v_cache.as_ptr(),
-                        df.attn_part_m.as_mut_ptr(),
-                        df.attn_part_l.as_mut_ptr(),
-                        df.attn_part_o.as_mut_ptr(),
-                        df.attn_out.as_mut_ptr(),
-                        b as i32,
-                        self.n_head as i32,
-                        self.n_head_kv as i32,
-                        layer.kv_cap as i32,
-                        if layer.is_full { 1 } else { 0 },
-                        df.d_pos_scalar.as_ptr(),
-                    )
-                },
-                "mg_v_attn_splitkv",
-            )?;
+            let layer_kv_cap = layer.kv_cap;
+            let layer_is_full = layer.is_full;
+            match &layer.kv_cache {
+                MgKvCache::F16 { k, v } => {
+                    check_cuda(
+                        unsafe {
+                            mg_qk_norm_rope_kv_write_batch_dpos(
+                                df.qkv.as_ptr(),
+                                df.q_cur.as_mut_ptr(),
+                                k.as_mut_ptr(),
+                                v.as_mut_ptr(),
+                                b as i32,
+                                self.n_head as i32,
+                                self.n_head_kv as i32,
+                                self.head_dim as i32,
+                                layer_kv_cap as i32,
+                                if layer_is_full { 1 } else { 0 },
+                                df.d_pos_scalar.as_ptr(),
+                                self.rope_theta,
+                                self.rms_eps,
+                                self.qk_scale_factor,
+                            )
+                        },
+                        "mg_v_qk_rope",
+                    )?;
+                    check_cuda(
+                        unsafe {
+                            mg_attn_verify_gated_splitkv_dpos(
+                                df.q_cur.as_ptr(),
+                                df.qkv.as_ptr(),
+                                k.as_ptr(),
+                                v.as_ptr(),
+                                df.attn_part_m.as_mut_ptr(),
+                                df.attn_part_l.as_mut_ptr(),
+                                df.attn_part_o.as_mut_ptr(),
+                                df.attn_out.as_mut_ptr(),
+                                b as i32,
+                                self.n_head as i32,
+                                self.n_head_kv as i32,
+                                layer_kv_cap as i32,
+                                if layer_is_full { 1 } else { 0 },
+                                df.d_pos_scalar.as_ptr(),
+                            )
+                        },
+                        "mg_v_attn_splitkv",
+                    )?;
+                }
+                MgKvCache::Q4Full { k_q4, k_s, v_q4, v_s } => {
+                    check_cuda(
+                        unsafe {
+                            mg_qk_norm_kv_write_q4_full_batch_dpos(
+                                df.qkv.as_ptr(),
+                                df.q_cur.as_mut_ptr(),
+                                k_q4.as_mut_ptr(),
+                                k_s.as_mut_ptr(),
+                                v_q4.as_mut_ptr(),
+                                v_s.as_mut_ptr(),
+                                b as i32,
+                                self.n_head as i32,
+                                self.n_head_kv as i32,
+                                self.head_dim as i32,
+                                layer_kv_cap as i32,
+                                df.d_pos_scalar.as_ptr(),
+                                self.rms_eps,
+                                self.qk_scale_factor,
+                            )
+                        },
+                        "mg_v_qk_q4",
+                    )?;
+                    check_cuda(
+                        unsafe {
+                            mg_attn_verify_q4_full_splitkv_dpos(
+                                df.q_cur.as_ptr(),
+                                df.qkv.as_ptr(),
+                                k_q4.as_ptr(),
+                                k_s.as_ptr(),
+                                v_q4.as_ptr(),
+                                v_s.as_ptr(),
+                                df.attn_part_m.as_mut_ptr(),
+                                df.attn_part_l.as_mut_ptr(),
+                                df.attn_part_o.as_mut_ptr(),
+                                df.attn_out.as_mut_ptr(),
+                                b as i32,
+                                self.n_head as i32,
+                                self.n_head_kv as i32,
+                                layer_kv_cap as i32,
+                                df.d_pos_scalar.as_ptr(),
+                            )
+                        },
+                        "mg_v_attn_q4_splitkv",
+                    )?;
+                }
+            }
 
             if layer.wo.in_scale.is_some() {
                 layer.wo.run_puli_verify(
@@ -3027,50 +3117,97 @@ impl MuseGlimmerEngine {
                 )?;
             }
 
-            // 2b. QK-Norm + qk_scale_factor + Sliding-only RoPE + KV Cache write
-            check_cuda(
-                unsafe {
-                    mg_qk_norm_rope_kv_write(
-                        self.ws.qkvg_buf.as_ptr(),
-                        self.ws.q_cur.as_mut_ptr(),
-                        self.layers[il].k_cache.as_mut_ptr(),
-                        self.layers[il].v_cache.as_mut_ptr(),
-                        self.n_head as i32,
-                        self.n_head_kv as i32,
-                        self.head_dim as i32,
-                        self.layers[il].kv_cap as i32,
-                        if self.layers[il].is_full { 1 } else { 0 },
-                        self.ws.d_pos.as_ptr(),
-                        self.rope_theta,
-                        self.rms_eps,
-                        self.qk_scale_factor,
-                    )
-                },
-                "mg_qk_rope",
-            )?;
-
-            // 2c. GQA Decode FlashDecoding (Split-KV across SMs) + Sigmoid Gate 融合
+            // 2b..2c. QK-Norm + Sliding-only RoPE + KV Cache write + Split-KV FlashDecoding
             let gate_ptr = unsafe { self.ws.qkvg_buf.as_ptr().add(q_dim + 2 * kv_dim) };
-            check_cuda(
-                unsafe {
-                    mg_attn_decode_gated_splitkv(
-                        self.ws.q_cur.as_ptr(),
-                        gate_ptr,
-                        self.layers[il].k_cache.as_ptr(),
-                        self.layers[il].v_cache.as_ptr(),
-                        self.ws.attn_part_m.as_mut_ptr(),
-                        self.ws.attn_part_l.as_mut_ptr(),
-                        self.ws.attn_part_o.as_mut_ptr(),
-                        self.ws.attn_out.as_mut_ptr(),
-                        self.n_head as i32,
-                        self.n_head_kv as i32,
-                        self.layers[il].kv_cap as i32,
-                        if self.layers[il].is_full { 1 } else { 0 },
-                        self.ws.d_pos.as_ptr(),
-                    )
-                },
-                "mg_attn_decode_splitkv",
-            )?;
+            let layer_kv_cap = self.layers[il].kv_cap;
+            let layer_is_full = self.layers[il].is_full;
+            match &self.layers[il].kv_cache {
+                MgKvCache::F16 { k, v } => {
+                    check_cuda(
+                        unsafe {
+                            mg_qk_norm_rope_kv_write(
+                                self.ws.qkvg_buf.as_ptr(),
+                                self.ws.q_cur.as_mut_ptr(),
+                                k.as_mut_ptr(),
+                                v.as_mut_ptr(),
+                                self.n_head as i32,
+                                self.n_head_kv as i32,
+                                self.head_dim as i32,
+                                layer_kv_cap as i32,
+                                if layer_is_full { 1 } else { 0 },
+                                self.ws.d_pos.as_ptr(),
+                                self.rope_theta,
+                                self.rms_eps,
+                                self.qk_scale_factor,
+                            )
+                        },
+                        "mg_qk_rope",
+                    )?;
+                    check_cuda(
+                        unsafe {
+                            mg_attn_decode_gated_splitkv(
+                                self.ws.q_cur.as_ptr(),
+                                gate_ptr,
+                                k.as_ptr(),
+                                v.as_ptr(),
+                                self.ws.attn_part_m.as_mut_ptr(),
+                                self.ws.attn_part_l.as_mut_ptr(),
+                                self.ws.attn_part_o.as_mut_ptr(),
+                                self.ws.attn_out.as_mut_ptr(),
+                                self.n_head as i32,
+                                self.n_head_kv as i32,
+                                layer_kv_cap as i32,
+                                if layer_is_full { 1 } else { 0 },
+                                self.ws.d_pos.as_ptr(),
+                            )
+                        },
+                        "mg_attn_decode_splitkv",
+                    )?;
+                }
+                MgKvCache::Q4Full { k_q4, k_s, v_q4, v_s } => {
+                    check_cuda(
+                        unsafe {
+                            mg_qk_norm_kv_write_q4_full(
+                                self.ws.qkvg_buf.as_ptr(),
+                                self.ws.q_cur.as_mut_ptr(),
+                                k_q4.as_mut_ptr(),
+                                k_s.as_mut_ptr(),
+                                v_q4.as_mut_ptr(),
+                                v_s.as_mut_ptr(),
+                                self.n_head as i32,
+                                self.n_head_kv as i32,
+                                self.head_dim as i32,
+                                layer_kv_cap as i32,
+                                self.ws.d_pos.as_ptr(),
+                                self.rms_eps,
+                                self.qk_scale_factor,
+                            )
+                        },
+                        "mg_qk_q4",
+                    )?;
+                    check_cuda(
+                        unsafe {
+                            mg_attn_decode_q4_full_splitkv(
+                                self.ws.q_cur.as_ptr(),
+                                gate_ptr,
+                                k_q4.as_ptr(),
+                                k_s.as_ptr(),
+                                v_q4.as_ptr(),
+                                v_s.as_ptr(),
+                                self.ws.attn_part_m.as_mut_ptr(),
+                                self.ws.attn_part_l.as_mut_ptr(),
+                                self.ws.attn_part_o.as_mut_ptr(),
+                                self.ws.attn_out.as_mut_ptr(),
+                                self.n_head as i32,
+                                self.n_head_kv as i32,
+                                layer_kv_cap as i32,
+                                self.ws.d_pos.as_ptr(),
+                            )
+                        },
+                        "mg_attn_decode_q4_splitkv",
+                    )?;
+                }
+            }
 
             // 2d. Output Projection (wo)
             if self.layers[il].wo.in_scale.is_some() {
@@ -3483,48 +3620,94 @@ impl MuseGlimmerEngine {
                     )?;
                 }
 
-                // 2b. QK-Norm + Sliding-Only RoPE + KV Cache write
-                check_cuda(
-                    unsafe {
-                        mg_qk_norm_rope_kv_write_batch(
-                            pf.qkvg.as_ptr(),
-                            pf.q_cur.as_mut_ptr(),
-                            layer.k_cache.as_mut_ptr(),
-                            layer.v_cache.as_mut_ptr(),
-                            b as i32,
-                            self.n_head as i32,
-                            self.n_head_kv as i32,
-                            self.head_dim as i32,
-                            layer.kv_cap as i32,
-                            if layer.is_full { 1 } else { 0 },
-                            cur_pos as i32,
-                            self.rope_theta,
-                            self.rms_eps,
-                            self.qk_scale_factor,
-                        )
-                    },
-                    "mg_pf_qk_rope",
-                )?;
-
-                // 2c. Batch Causal Sliding/Full FlashAttention + Sigmoid Gate
-                check_cuda(
-                    unsafe {
-                        mg_attn_prefill_gated_batch(
-                            pf.q_cur.as_ptr(),
-                            pf.qkvg.as_ptr(),
-                            layer.k_cache.as_ptr(),
-                            layer.v_cache.as_ptr(),
-                            pf.attn_out.as_mut_ptr(),
-                            b as i32,
-                            self.n_head as i32,
-                            self.n_head_kv as i32,
-                            layer.kv_cap as i32,
-                            if layer.is_full { 1 } else { 0 },
-                            cur_pos as i32,
-                        )
-                    },
-                    "mg_pf_attn",
-                )?;
+                // 2b..2c. QK-Norm + Sliding-Only RoPE + KV Cache write + Batch Causal FlashAttention
+                let layer_kv_cap = layer.kv_cap;
+                let layer_is_full = layer.is_full;
+                match &layer.kv_cache {
+                    MgKvCache::F16 { k, v } => {
+                        check_cuda(
+                            unsafe {
+                                mg_qk_norm_rope_kv_write_batch(
+                                    pf.qkvg.as_ptr(),
+                                    pf.q_cur.as_mut_ptr(),
+                                    k.as_mut_ptr(),
+                                    v.as_mut_ptr(),
+                                    b as i32,
+                                    self.n_head as i32,
+                                    self.n_head_kv as i32,
+                                    self.head_dim as i32,
+                                    layer_kv_cap as i32,
+                                    if layer_is_full { 1 } else { 0 },
+                                    cur_pos as i32,
+                                    self.rope_theta,
+                                    self.rms_eps,
+                                    self.qk_scale_factor,
+                                )
+                            },
+                            "mg_pf_qk_rope",
+                        )?;
+                        check_cuda(
+                            unsafe {
+                                mg_attn_prefill_gated_batch(
+                                    pf.q_cur.as_ptr(),
+                                    pf.qkvg.as_ptr(),
+                                    k.as_ptr(),
+                                    v.as_ptr(),
+                                    pf.attn_out.as_mut_ptr(),
+                                    b as i32,
+                                    self.n_head as i32,
+                                    self.n_head_kv as i32,
+                                    layer_kv_cap as i32,
+                                    if layer_is_full { 1 } else { 0 },
+                                    cur_pos as i32,
+                                )
+                            },
+                            "mg_pf_attn",
+                        )?;
+                    }
+                    MgKvCache::Q4Full { k_q4, k_s, v_q4, v_s } => {
+                        check_cuda(
+                            unsafe {
+                                mg_qk_norm_kv_write_q4_full_batch(
+                                    pf.qkvg.as_ptr(),
+                                    pf.q_cur.as_mut_ptr(),
+                                    k_q4.as_mut_ptr(),
+                                    k_s.as_mut_ptr(),
+                                    v_q4.as_mut_ptr(),
+                                    v_s.as_mut_ptr(),
+                                    b as i32,
+                                    self.n_head as i32,
+                                    self.n_head_kv as i32,
+                                    self.head_dim as i32,
+                                    layer_kv_cap as i32,
+                                    cur_pos as i32,
+                                    self.rms_eps,
+                                    self.qk_scale_factor,
+                                )
+                            },
+                            "mg_pf_qk_q4",
+                        )?;
+                        check_cuda(
+                            unsafe {
+                                mg_attn_prefill_q4_full_batch(
+                                    pf.q_cur.as_ptr(),
+                                    pf.qkvg.as_ptr(),
+                                    k_q4.as_ptr(),
+                                    k_s.as_ptr(),
+                                    v_q4.as_ptr(),
+                                    v_s.as_ptr(),
+                                    pf.attn_out.as_mut_ptr(),
+                                    b as i32,
+                                    self.n_head as i32,
+                                    self.n_head_kv as i32,
+                                    layer_kv_cap as i32,
+                                    cur_pos as i32,
+                                )
+                            },
+                            "mg_pf_attn_q4",
+                        )?;
+                    }
+                }
 
                 // 2d. Output Projection (wo)
                 if layer.wo.in_scale.is_some() {

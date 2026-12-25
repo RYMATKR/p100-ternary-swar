@@ -62,6 +62,8 @@ pub struct ApiServerConfig {
     pub eagle_thresh: f32,
     pub default_enable_thinking: bool,
     pub default_think_mode: ThinkMode,
+    /// 既定の思考トークン上限（None = 無制限、上限到達で本文生成へ強制移行）
+    pub default_max_thinking_tokens: Option<usize>,
     /// 実行中 1 件を除いた最大待機キュー長（超過時は 429 Too Many Requests）
     pub max_queue: usize,
     /// キュー待機タイムアウト秒数（超過時は 503 Service Unavailable）
@@ -85,6 +87,7 @@ impl Default for ApiServerConfig {
             eagle_thresh: 0.50,
             default_enable_thinking: false,
             default_think_mode: ThinkMode::Passthrough,
+            default_max_thinking_tokens: None,
             max_queue: 8,
             queue_timeout_secs: 60,
             request_timeout_secs: 300,
@@ -103,6 +106,8 @@ pub struct GenerationRequest {
     pub max_tokens: usize,
     pub sampling: SamplingParams,
     pub deadline: Option<Instant>,
+    pub enable_thinking: bool,
+    pub max_thinking_tokens: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -154,6 +159,7 @@ pub struct QueueSnapshot {
 pub enum QueueError {
     Full { waiting: usize, max_queue: usize },
     Timeout { waited_secs: u64 },
+    Cancelled,
 }
 
 pub struct QueuePermit<'a> {
@@ -199,8 +205,19 @@ impl RequestQueue {
     }
 
     pub fn acquire(&self) -> Result<QueuePermit<'_>, QueueError> {
+        self.acquire_with_cancel(|| false)
+    }
+
+    /// クライアント切断を 200ms 周期で監視しながら FIFO スロットを取得する
+    pub fn acquire_with_cancel<F>(&self, mut is_cancelled: F) -> Result<QueuePermit<'_>, QueueError>
+    where
+        F: FnMut() -> bool,
+    {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if !guard.active && guard.waiting.is_empty() {
+            if is_cancelled() {
+                return Err(QueueError::Cancelled);
+            }
             guard.active = true;
             return Ok(QueuePermit { queue: self });
         }
@@ -218,6 +235,12 @@ impl RequestQueue {
 
         let deadline = Instant::now() + self.queue_timeout;
         loop {
+            if is_cancelled() {
+                guard.waiting.retain(|&t| t != ticket);
+                self.cv.notify_all();
+                return Err(QueueError::Cancelled);
+            }
+
             if !guard.active && guard.waiting.front().copied() == Some(ticket) {
                 guard.waiting.pop_front();
                 guard.active = true;
@@ -233,7 +256,9 @@ impl RequestQueue {
                 });
             }
 
-            let wait_dur = deadline.saturating_duration_since(now);
+            let wait_dur = deadline
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(200));
             let (new_guard, _) = self
                 .cv
                 .wait_timeout(guard, wait_dur)
@@ -295,6 +320,10 @@ pub struct ChatCompletionRequest {
     pub think_mode: Option<String>,
     #[serde(default)]
     pub separate_thinking: Option<bool>,
+    #[serde(default)]
+    pub max_thinking_tokens: Option<usize>,
+    #[serde(default)]
+    pub thinking_budget: Option<usize>,
     #[serde(default)]
     pub response_format: Option<Value>,
 }
@@ -903,6 +932,14 @@ pub fn format_qwen35_chat(messages: &[ChatMessage], enable_thinking: bool) -> St
 }
 
 pub fn format_muse_glimmer_chat(messages: &[ChatMessage], enable_thinking: bool) -> String {
+    format_muse_glimmer_chat_with_budget(messages, enable_thinking, None)
+}
+
+pub fn format_muse_glimmer_chat_with_budget(
+    messages: &[ChatMessage],
+    enable_thinking: bool,
+    max_thinking_tokens: Option<usize>,
+) -> String {
     let mut s = String::from("<|begin_of_text|>");
     let mut sys_instructions: Option<String> = None;
     let mut rest_start = 0usize;
@@ -923,7 +960,14 @@ pub fn format_muse_glimmer_chat(messages: &[ChatMessage], enable_thinking: bool)
             sys_parts.push(inst);
         }
     }
-    let effort = if enable_thinking { "256" } else { "8" };
+    let effort = if enable_thinking {
+        match max_thinking_tokens {
+            Some(b) if b > 0 => b.clamp(16, 512).to_string(),
+            _ => "256".to_string(),
+        }
+    } else {
+        "8".to_string()
+    };
     sys_parts.push(format!("Reasoning strength: {}.", effort));
     sys_parts.push(
         "Use the appropriate recipient for each message:\n\n\
@@ -981,10 +1025,61 @@ pub fn format_chat_messages(
     messages: &[ChatMessage],
     enable_thinking: bool,
 ) -> String {
+    format_chat_messages_with_budget(kind, messages, enable_thinking, None)
+}
+
+pub fn format_chat_messages_with_budget(
+    kind: ChatTemplateKind,
+    messages: &[ChatMessage],
+    enable_thinking: bool,
+    max_thinking_tokens: Option<usize>,
+) -> String {
     match kind {
         ChatTemplateKind::Qwen35 => format_qwen35_chat(messages, enable_thinking),
-        ChatTemplateKind::MuseGlimmer => format_muse_glimmer_chat(messages, enable_thinking),
+        ChatTemplateKind::MuseGlimmer => {
+            format_muse_glimmer_chat_with_budget(messages, enable_thinking, max_thinking_tokens)
+        }
     }
+}
+
+/// 非ブロッキング peek でクライアント切断（FIN/RST）を即座に検知する
+fn is_stream_disconnected(stream: &TcpStream) -> bool {
+    if stream.set_nonblocking(true).is_err() {
+        return false;
+    }
+    let mut probe = [0u8; 1];
+    let dead = match stream.peek(&mut probe) {
+        Ok(0) => true,
+        Ok(_) => false,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => false,
+        Err(_) => true,
+    };
+    let _ = stream.set_nonblocking(false);
+    dead
+}
+
+fn build_timings_json(g: &BackendGenStats, queue_wait_ms: f64) -> Value {
+    let pf_toks = g.prompt_tokens.saturating_sub(g.cached_prefix_len);
+    let pf_tps = if g.prefill_s > 0.0 {
+        pf_toks as f64 / g.prefill_s
+    } else {
+        0.0
+    };
+    let dec_tps = if g.decode_s > 0.0 {
+        g.completion_tokens as f64 / g.decode_s
+    } else {
+        0.0
+    };
+    json!({
+        "queue_wait_ms": queue_wait_ms,
+        "prompt_n": pf_toks,
+        "cache_n": g.cached_prefix_len,
+        "prompt_ms": g.prefill_s * 1000.0,
+        "prompt_per_second": pf_tps,
+        "predicted_n": g.completion_tokens,
+        "predicted_ms": g.decode_s * 1000.0,
+        "predicted_per_second": dec_tps,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1152,6 +1247,7 @@ fn write_queue_error(stream: &mut TcpStream, err: QueueError) {
                 ),
             );
         }
+        QueueError::Cancelled => {}
     }
 }
 
@@ -1342,15 +1438,26 @@ fn handle_chat_completions<B: InferenceBackend>(
     let enable_thinking = parsed
         .enable_thinking
         .unwrap_or(app.cfg.default_enable_thinking);
+    let max_thinking_tokens = parsed
+        .max_thinking_tokens
+        .or(parsed.thinking_budget)
+        .or(app.cfg.default_max_thinking_tokens)
+        .filter(|&n| n > 0);
 
-    // 1. FIFO 推論スロット取得（SSE ヘッダー送信前に実施し、混雑時は 429 / 503 JSON を確実に返す）
-    let _permit = match app.queue.acquire() {
+    // 1. FIFO 推論スロット取得（待機中もクライアント切断を監視、混雑時は 429 / 503 JSON）
+    let t_queue = Instant::now();
+    let _permit = match app.queue.acquire_with_cancel(|| is_stream_disconnected(stream)) {
         Ok(p) => p,
+        Err(QueueError::Cancelled) => {
+            eprintln!("[queue] /v1/chat/completions client disconnected while waiting in queue");
+            return;
+        }
         Err(qerr) => {
             write_queue_error(stream, qerr);
             return;
         }
     };
+    let queue_wait_ms = t_queue.elapsed().as_secs_f64() * 1000.0;
 
     let mut backend = match app.backend.lock() {
         Ok(g) => g,
@@ -1370,7 +1477,12 @@ fn handle_chat_completions<B: InferenceBackend>(
     };
 
     // 2. チャットテンプレート整形 & トークン化 & 長さバリデーション
-    let formatted = format_chat_messages(app.cfg.chat_template, &parsed.messages, enable_thinking);
+    let formatted = format_chat_messages_with_budget(
+        app.cfg.chat_template,
+        &parsed.messages,
+        enable_thinking,
+        max_thinking_tokens,
+    );
     let prompt_tokens = backend.encode(&formatted);
     if prompt_tokens.is_empty() {
         write_json_response(
@@ -1425,6 +1537,8 @@ fn handle_chat_completions<B: InferenceBackend>(
         max_tokens,
         sampling,
         deadline,
+        enable_thinking,
+        max_thinking_tokens,
     };
 
     let mut stop_filter = StopSequenceFilter::new(stop_strings);
@@ -1452,6 +1566,7 @@ fn handle_chat_completions<B: InferenceBackend>(
         }
 
         let mut disconnected = false;
+        let mut piece_ticks = 0usize;
         let send_filtered = |stream: &mut TcpStream, fd: FilteredDelta| -> bool {
             if !fd.reasoning.is_empty() {
                 let chunk = json!({
@@ -1491,19 +1606,27 @@ fn handle_chat_completions<B: InferenceBackend>(
         };
 
         let res = backend.generate(&gen_req, &mut |piece| {
+            piece_ticks += 1;
             let (emitted, hit_stop) = stop_filter.push(piece);
+            let mut wrote_any = false;
             if !emitted.is_empty() {
                 let fd = think_filter.push(&emitted);
+                wrote_any = !fd.reasoning.is_empty() || !fd.content.is_empty();
                 if !send_filtered(stream, fd) {
                     disconnected = true;
                     return false;
                 }
+            }
+            if !wrote_any && (piece_ticks & 3) == 0 && is_stream_disconnected(stream) {
+                disconnected = true;
+                return false;
             }
             !hit_stop
         });
 
         match res {
             Ok(mut g) => {
+                let timings = build_timings_json(&g, queue_wait_ms);
                 if !disconnected {
                     let rem_stop = stop_filter.flush();
                     if !rem_stop.is_empty() {
@@ -1527,7 +1650,8 @@ fn handle_chat_completions<B: InferenceBackend>(
                             "delta": {},
                             "logprobs": Value::Null,
                             "finish_reason": g.finish_reason
-                        }]
+                        }],
+                        "timings": timings
                     });
                     let _ = write_sse_chunk(stream, &end_chunk.to_string());
                     if include_usage {
@@ -1541,7 +1665,8 @@ fn handle_chat_completions<B: InferenceBackend>(
                                 prompt_tokens: g.prompt_tokens,
                                 completion_tokens: g.completion_tokens,
                                 total_tokens: g.prompt_tokens + g.completion_tokens,
-                            }
+                            },
+                            "timings": timings
                         });
                         let _ = write_sse_chunk(stream, &usage_chunk.to_string());
                     }
@@ -1560,8 +1685,9 @@ fn handle_chat_completions<B: InferenceBackend>(
                     0.0
                 };
                 eprintln!(
-                    "[{}] SSE /v1/chat/completions | prompt={} (cache_hit={}) pf={:.1} tok/s | gen={} dec={:.2} tok/s ({:.2}s) temp={:.2} top_p={:.2} think={}{}",
+                    "[{}] SSE /v1/chat/completions | qwait={:.0}ms prompt={} (cache_hit={}) pf={:.1} tok/s | gen={} dec={:.2} tok/s ({:.2}s) temp={:.2} top_p={:.2} think={}{}{}",
                     req_id,
+                    queue_wait_ms,
                     g.prompt_tokens,
                     g.cached_prefix_len,
                     pf_tps,
@@ -1571,20 +1697,30 @@ fn handle_chat_completions<B: InferenceBackend>(
                     sampling.temperature,
                     sampling.top_p,
                     think_mode.as_str(),
-                    if g.timed_out { " [REQUEST_TIMEOUT]" } else { "" }
+                    if g.timed_out { " [REQUEST_TIMEOUT]" } else { "" },
+                    if disconnected { " [CLIENT_DISCONNECTED]" } else { "" }
                 );
             }
             Err(e) => {
-                let err_chunk = openai_error_body(e, "server_error", None, Some("internal_error"));
-                let _ = write_sse_chunk(stream, &err_chunk.to_string());
-                write_sse_end(stream);
+                if !disconnected {
+                    let err_chunk = openai_error_body(e, "server_error", None, Some("internal_error"));
+                    let _ = write_sse_chunk(stream, &err_chunk.to_string());
+                    write_sse_end(stream);
+                }
             }
         }
     } else {
         let mut content_acc = String::new();
         let mut reasoning_acc = String::new();
+        let mut disconnected = false;
+        let mut piece_ticks = 0usize;
 
         let res = backend.generate(&gen_req, &mut |piece| {
+            piece_ticks += 1;
+            if (piece_ticks & 1) == 0 && is_stream_disconnected(stream) {
+                disconnected = true;
+                return false;
+            }
             let (emitted, hit_stop) = stop_filter.push(piece);
             if !emitted.is_empty() {
                 let fd = think_filter.push(&emitted);
@@ -1596,20 +1732,7 @@ fn handle_chat_completions<B: InferenceBackend>(
 
         match res {
             Ok(mut g) => {
-                let rem_stop = stop_filter.flush();
-                if !rem_stop.is_empty() {
-                    let fd = think_filter.push(&rem_stop);
-                    content_acc.push_str(&fd.content);
-                    reasoning_acc.push_str(&fd.reasoning);
-                }
-                let fd_tail = think_filter.flush();
-                content_acc.push_str(&fd_tail.content);
-                reasoning_acc.push_str(&fd_tail.reasoning);
-
-                if stop_filter.hit_stop() {
-                    g.finish_reason = "stop".to_string();
-                }
-
+                let timings = build_timings_json(&g, queue_wait_ms);
                 let pf_toks = g.prompt_tokens.saturating_sub(g.cached_prefix_len);
                 let pf_tps = if g.prefill_s > 0.0 {
                     pf_toks as f64 / g.prefill_s
@@ -1622,43 +1745,54 @@ fn handle_chat_completions<B: InferenceBackend>(
                     0.0
                 };
 
-                let mut msg = json!({
-                    "role": "assistant",
-                    "content": content_acc
-                });
-                if think_mode == ThinkMode::Split && !reasoning_acc.is_empty() {
-                    msg["reasoning_content"] = json!(reasoning_acc);
-                }
-
-                let body = json!({
-                    "id": req_id,
-                    "object": "chat.completion",
-                    "created": created,
-                    "model": model_id,
-                    "choices": [{
-                        "index": 0,
-                        "message": msg,
-                        "logprobs": Value::Null,
-                        "finish_reason": g.finish_reason
-                    }],
-                    "usage": UsageInfo {
-                        prompt_tokens: g.prompt_tokens,
-                        completion_tokens: g.completion_tokens,
-                        total_tokens: g.prompt_tokens + g.completion_tokens,
-                    },
-                    "timings": {
-                        "prompt_n": pf_toks,
-                        "cache_n": g.cached_prefix_len,
-                        "prompt_per_second": pf_tps,
-                        "predicted_n": g.completion_tokens,
-                        "predicted_per_second": dec_tps,
+                if !disconnected {
+                    let rem_stop = stop_filter.flush();
+                    if !rem_stop.is_empty() {
+                        let fd = think_filter.push(&rem_stop);
+                        content_acc.push_str(&fd.content);
+                        reasoning_acc.push_str(&fd.reasoning);
                     }
-                });
-                let attr_hdr = attribution_header(&app.cfg);
-                write_json_response_with_headers(stream, "200 OK", &attr_hdr, &body);
+                    let fd_tail = think_filter.flush();
+                    content_acc.push_str(&fd_tail.content);
+                    reasoning_acc.push_str(&fd_tail.reasoning);
+
+                    if stop_filter.hit_stop() {
+                        g.finish_reason = "stop".to_string();
+                    }
+
+                    let mut msg = json!({
+                        "role": "assistant",
+                        "content": content_acc
+                    });
+                    if think_mode == ThinkMode::Split && !reasoning_acc.is_empty() {
+                        msg["reasoning_content"] = json!(reasoning_acc);
+                    }
+
+                    let body = json!({
+                        "id": req_id,
+                        "object": "chat.completion",
+                        "created": created,
+                        "model": model_id,
+                        "choices": [{
+                            "index": 0,
+                            "message": msg,
+                            "logprobs": Value::Null,
+                            "finish_reason": g.finish_reason
+                        }],
+                        "usage": UsageInfo {
+                            prompt_tokens: g.prompt_tokens,
+                            completion_tokens: g.completion_tokens,
+                            total_tokens: g.prompt_tokens + g.completion_tokens,
+                        },
+                        "timings": timings
+                    });
+                    let attr_hdr = attribution_header(&app.cfg);
+                    write_json_response_with_headers(stream, "200 OK", &attr_hdr, &body);
+                }
                 eprintln!(
-                    "[{}] JSON /v1/chat/completions | prompt={} (cache_hit={}) pf={:.1} tok/s | gen={} dec={:.2} tok/s ({:.2}s) temp={:.2} top_p={:.2} think={}{}",
+                    "[{}] JSON /v1/chat/completions | qwait={:.0}ms prompt={} (cache_hit={}) pf={:.1} tok/s | gen={} dec={:.2} tok/s ({:.2}s) temp={:.2} top_p={:.2} think={}{}{}",
                     req_id,
+                    queue_wait_ms,
                     g.prompt_tokens,
                     g.cached_prefix_len,
                     pf_tps,
@@ -1668,15 +1802,18 @@ fn handle_chat_completions<B: InferenceBackend>(
                     sampling.temperature,
                     sampling.top_p,
                     think_mode.as_str(),
-                    if g.timed_out { " [REQUEST_TIMEOUT]" } else { "" }
+                    if g.timed_out { " [REQUEST_TIMEOUT]" } else { "" },
+                    if disconnected { " [CLIENT_DISCONNECTED]" } else { "" }
                 );
             }
             Err(e) => {
-                write_json_response(
-                    stream,
-                    "500 Internal Server Error",
-                    &openai_error_body(e, "server_error", None, Some("internal_error")),
-                );
+                if !disconnected {
+                    write_json_response(
+                        stream,
+                        "500 Internal Server Error",
+                        &openai_error_body(e, "server_error", None, Some("internal_error")),
+                    );
+                }
             }
         }
     }
@@ -1731,13 +1868,16 @@ fn handle_completions<B: InferenceBackend>(
         .unwrap_or(false);
     let stop_strings = parsed.stop.map(|s| s.into_vec()).unwrap_or_default();
 
-    let _permit = match app.queue.acquire() {
+    let t_queue = Instant::now();
+    let _permit = match app.queue.acquire_with_cancel(|| is_stream_disconnected(stream)) {
         Ok(p) => p,
+        Err(QueueError::Cancelled) => return,
         Err(qerr) => {
             write_queue_error(stream, qerr);
             return;
         }
     };
+    let queue_wait_ms = t_queue.elapsed().as_secs_f64() * 1000.0;
 
     let mut backend = match app.backend.lock() {
         Ok(g) => g,
@@ -1801,6 +1941,8 @@ fn handle_completions<B: InferenceBackend>(
         max_tokens,
         sampling,
         deadline,
+        enable_thinking: false,
+        max_thinking_tokens: None,
     };
 
     let mut stop_filter = StopSequenceFilter::new(stop_strings);
@@ -1836,6 +1978,7 @@ fn handle_completions<B: InferenceBackend>(
 
         match res {
             Ok(mut g) => {
+                let timings = build_timings_json(&g, queue_wait_ms);
                 if !disconnected {
                     let rem = stop_filter.flush();
                     if !rem.is_empty() {
@@ -1866,7 +2009,8 @@ fn handle_completions<B: InferenceBackend>(
                             "text": "",
                             "logprobs": Value::Null,
                             "finish_reason": g.finish_reason
-                        }]
+                        }],
+                        "timings": timings
                     });
                     let _ = write_sse_chunk(stream, &end_chunk.to_string());
                     if include_usage {
@@ -1880,7 +2024,8 @@ fn handle_completions<B: InferenceBackend>(
                                 prompt_tokens: g.prompt_tokens,
                                 completion_tokens: g.completion_tokens,
                                 total_tokens: g.prompt_tokens + g.completion_tokens,
-                            }
+                            },
+                            "timings": timings
                         });
                         let _ = write_sse_chunk(stream, &usage_chunk.to_string());
                     }
@@ -1888,14 +2033,23 @@ fn handle_completions<B: InferenceBackend>(
                 }
             }
             Err(e) => {
-                let err_chunk = openai_error_body(e, "server_error", None, Some("internal_error"));
-                let _ = write_sse_chunk(stream, &err_chunk.to_string());
-                write_sse_end(stream);
+                if !disconnected {
+                    let err_chunk = openai_error_body(e, "server_error", None, Some("internal_error"));
+                    let _ = write_sse_chunk(stream, &err_chunk.to_string());
+                    write_sse_end(stream);
+                }
             }
         }
     } else {
         let mut full_text = String::new();
+        let mut disconnected = false;
+        let mut piece_ticks = 0usize;
         let res = backend.generate(&gen_req, &mut |piece| {
+            piece_ticks += 1;
+            if (piece_ticks & 1) == 0 && is_stream_disconnected(stream) {
+                disconnected = true;
+                return false;
+            }
             let (emitted, hit_stop) = stop_filter.push(piece);
             full_text.push_str(&emitted);
             !hit_stop
@@ -1903,36 +2057,42 @@ fn handle_completions<B: InferenceBackend>(
 
         match res {
             Ok(mut g) => {
-                full_text.push_str(&stop_filter.flush());
-                if stop_filter.hit_stop() {
-                    g.finish_reason = "stop".to_string();
-                }
-                let body = json!({
-                    "id": req_id,
-                    "object": "text_completion",
-                    "created": created,
-                    "model": model_id,
-                    "choices": [{
-                        "index": 0,
-                        "text": full_text,
-                        "logprobs": Value::Null,
-                        "finish_reason": g.finish_reason
-                    }],
-                    "usage": UsageInfo {
-                        prompt_tokens: g.prompt_tokens,
-                        completion_tokens: g.completion_tokens,
-                        total_tokens: g.prompt_tokens + g.completion_tokens,
+                if !disconnected {
+                    full_text.push_str(&stop_filter.flush());
+                    if stop_filter.hit_stop() {
+                        g.finish_reason = "stop".to_string();
                     }
-                });
-                let attr_hdr = attribution_header(&app.cfg);
-                write_json_response_with_headers(stream, "200 OK", &attr_hdr, &body);
+                    let timings = build_timings_json(&g, queue_wait_ms);
+                    let body = json!({
+                        "id": req_id,
+                        "object": "text_completion",
+                        "created": created,
+                        "model": model_id,
+                        "choices": [{
+                            "index": 0,
+                            "text": full_text,
+                            "logprobs": Value::Null,
+                            "finish_reason": g.finish_reason
+                        }],
+                        "usage": UsageInfo {
+                            prompt_tokens: g.prompt_tokens,
+                            completion_tokens: g.completion_tokens,
+                            total_tokens: g.prompt_tokens + g.completion_tokens,
+                        },
+                        "timings": timings
+                    });
+                    let attr_hdr = attribution_header(&app.cfg);
+                    write_json_response_with_headers(stream, "200 OK", &attr_hdr, &body);
+                }
             }
             Err(e) => {
-                write_json_response(
-                    stream,
-                    "500 Internal Server Error",
-                    &openai_error_body(e, "server_error", None, Some("internal_error")),
-                );
+                if !disconnected {
+                    write_json_response(
+                        stream,
+                        "500 Internal Server Error",
+                        &openai_error_body(e, "server_error", None, Some("internal_error")),
+                    );
+                }
             }
         }
     }
@@ -1981,6 +2141,7 @@ pub fn handle_client<B: InferenceBackend>(app: Arc<SharedApiApp<B>>, mut stream:
                 "cached_tokens": cached,
                 "default_thinking": app.cfg.default_enable_thinking,
                 "think_mode": app.cfg.default_think_mode.as_str(),
+                "default_max_thinking_tokens": app.cfg.default_max_thinking_tokens,
                 "queue_active": q.active,
                 "queue_waiting": q.waiting,
                 "max_queue": q.max_queue,
@@ -2649,12 +2810,73 @@ mod tests {
         assert_eq!(jc, 200);
         assert!(jhead.contains(&format!("X-Model-Attribution: {}", attr)));
 
-        let (sc, shead, _) = post_json(
+        let (sc, shead, sbody) = post_json(
             &addr,
             "/v1/chat/completions",
             &json!({"messages": [{"role": "user", "content": "hi"}], "stream": true}),
         );
         assert_eq!(sc, 200);
         assert!(shead.contains(&format!("X-Model-Attribution: {}", attr)));
+        assert!(sbody.contains("\"timings\""));
+        assert!(sbody.contains("\"queue_wait_ms\""));
+    }
+
+    #[test]
+    fn test_client_disconnect_aborts_non_streaming_generation_and_frees_slot() {
+        let cfg = ApiServerConfig {
+            max_queue: 2,
+            queue_timeout_secs: 5,
+            ..ApiServerConfig::default()
+        };
+        // 40 tokens × 50ms = 2.0s かかる遅い生成
+        let pieces: Vec<&str> = vec!["tok "; 40];
+        let backend = MockBackend::new(pieces, 50);
+        let (addr, _) = spawn_mock_server(cfg, backend);
+
+        // クライアント1: 非ストリーム POST を送った直後に切断!
+        let payload = json!({"messages": [{"role": "user", "content": "slow"}]}).to_string();
+        let req = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            addr,
+            payload.len(),
+            payload
+        );
+        {
+            let mut s1 = TcpStream::connect(&addr).unwrap();
+            s1.write_all(req.as_bytes()).unwrap();
+            s1.flush().unwrap();
+            thread::sleep(Duration::from_millis(90));
+            drop(s1);
+        }
+
+        // 切断検知で即座に中断・枠解放されるため、2.0s 待たずに次リクエストがすぐ通る!
+        let t0 = Instant::now();
+        let (code2, _, body2) = post_json(
+            &addr,
+            "/v1/chat/completions",
+            &json!({"messages": [{"role": "user", "content": "fast"}], "max_tokens": 2}),
+        );
+        let elapsed = t0.elapsed();
+        assert_eq!(code2, 200);
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "expected prompt abort on client disconnect, took {:?}",
+            elapsed
+        );
+        let v2: Value = serde_json::from_str(&body2).unwrap();
+        assert!(v2["timings"]["queue_wait_ms"].as_f64().is_some());
+        assert!(v2["timings"]["predicted_per_second"].as_f64().is_some());
+    }
+
+    #[test]
+    fn test_muse_glimmer_thinking_budget_sets_reasoning_strength() {
+        let msgs = vec![ChatMessage {
+            role: "user".to_string(),
+            content: MessageContent::Text("Solve x+1=2".to_string()),
+        }];
+        let p = format_muse_glimmer_chat_with_budget(&msgs, true, Some(128));
+        assert!(p.contains("Reasoning strength: 128."));
+        let p_hi = format_muse_glimmer_chat_with_budget(&msgs, true, Some(1000));
+        assert!(p_hi.contains("Reasoning strength: 512."));
     }
 }
