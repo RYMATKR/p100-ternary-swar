@@ -4,7 +4,7 @@
 
 A standalone **Rust + CUDA (`sm_60`)** ternary (1.58-bit) LLM inference engine and OpenAI-compatible API server built from scratch for **NVIDIA Tesla P100 (16 GB HBM2, Pascal, no Tensor Cores, no `__dp4a`)** — designed for **zero host-RAM offload (100% VRAM resident)**.
 
-Supports **two frontier 27B–30B model families** on a single 2016 Tesla P100:
+Supports **three frontier 27B–30B ternary model configurations** on a single 2016 Tesla P100:
 
 ### 1. `Ternary-Bonsai-2.5-27B` (64-layer Qwen3.5 Hybrid: 48 GDN SSM + 16 Full Attention)
 - **55.98 tok/s** pure Batch=1 decode (**2.20×** faster than official `llama.cpp-prism` on `sm_60`)
@@ -16,6 +16,11 @@ Supports **two frontier 27B–30B model families** on a single 2016 Tesla P100:
 - **53.06 tok/s** CLI / **56.84 tok/s** SSE decode (**1.87×** over single-token baseline, **100% bit-exact** lossless verification) using ternary `DFlash-2` (`blk=4, vk=3`) + single-launch CUDA Graphs
 - **149.1 tok/s** chunked prefill (**9.15×** vs sequential) with **zero host-RAM offload** (`15.5 GiB / 16 GiB` VRAM @ 32K context, `330 MiB` host RAM, `0` Swap)
 - **43.93 tok/s** strict tool-calling JSON, **42.70 tok/s** chain-of-thought (`to=self`), and **33.04 tok/s** at 6.8K context with 100% Needle-in-a-Haystack pass and $O(N \log N)$ fast BPE tokenization (`< 0.1 s` for 6.8K prompts)
+
+### 3. `Loyal-Puli-1.5-30B` (`TQ1_G`, 7.6 GB) + Ternary `DFlash-2` (Full **131K Context** in 16 GB VRAM)
+- Native **GGML `TQ1_G` (type 144)** + `Q4_1` + `Q8_0` + per-channel `in_scale` `FWHT-512` support with custom **Column-Major Pos/Neg 16-entry LUT** CUDA kernels (**421.7 GB/s** on MLP projections, **0 bytes spill** across all 18 kernels)
+- **31.6–32.1 tok/s** single-token decode and **123.0 tok/s** chunked prefill; **41.92–44.65 tok/s** (**100% bit-exact**, **75.3–88.9% acceptance**) when paired with the ternary `DFlash-2` drafter (`blk=4, vk=3`)
+- Fits the **entire 131,072-token (131K) full context** inside a single 16 GB P100 with zero host-RAM offload (**11.06 GiB** single / **~13.0 GiB** with DFlash-2, `282 MiB` host RAM, `0` Swap) and automatically attaches NAL Section 10 attribution headers (`X-Model-Attribution`)
 
 ### Shared Native API Server
 - Zero-dependency native **OpenAI-compatible HTTP/SSE API server** (`ternary-swar-server`, ~3.7 MB binary) with multi-turn Prefix KV/GDN cache reuse, `temperature`/`top_p` sampling, `<think>` & Muse Glimmer `to=self` `split`/`strip` filtering, and FIFO request queuing.
@@ -57,6 +62,16 @@ Measured on Ubuntu 24.04 / CUDA 12.6 / NVIDIA Driver 580.x. Zero host-RAM offloa
 | Chunked Prefill (4K–6.7K) | ~16.3 tok/s *(seq)* | **149.1 tok/s** | **9.15×** vs sequential (`0.14 s` fast BPE for 6.7K) |
 | 6.8K Long-Context Multi-Turn (`cache_hit=6,734`) | — | **33.04 tok/s** *(cool)* / **23.19 tok/s** *(sustained)* | **3.58 s** total wall time, 100% NIAH pass (2.4K/4.4K/6.7K) |
 
+### `Loyal-Puli-1.5-30B` (`TQ1_G`, 7.6 GB) + Ternary `DFlash-2` (**64K–131K Full Context**, 100% VRAM Resident)
+
+Official ternary QAT model (`LoyalAI/Loyal-Puli-1.5-30B-GGUF`) running with custom Column-Major Pos/Neg 16-entry LUT CUDA kernels (`puli_ops.cu`). Full **131K context** fits in **`11,059 / 16,384 MiB` VRAM** single (`282 MiB` host RAM, `0` Swap) and **`~13.0 / 16.0 GiB` VRAM** with ternary DFlash-2.
+
+| Workload | Baseline (Batch=1) | **`+ DFlash-2` (`blk=4, vk=3`)** | Notes |
+|---|---:|---:|---|
+| Japanese QA + Python (`is_prime`, 32K) | **32.08 tok/s** (`31.17 ms/tok`) | — | **122.96 tok/s** prefill, accurate JP & Python |
+| Python Code + Complexity (**131K ctx**) | **31.57 tok/s** (`31.68 ms/tok`) | **41.92 tok/s** (`23.86 ms/tok`) | **75.3% accept** (`3.27 tok/step`), **100% bit-exact** |
+| Strict Tool-Calling JSON (32K) | — | **44.65 tok/s** (`22.40 ms/tok`) | **88.9% accept** (`3.50 tok/step`), clean single-line JSON |
+
 ---
 
 ## Key Technical Highlights
@@ -70,7 +85,8 @@ Measured on Ubuntu 24.04 / CUDA 12.6 / NVIDIA Driver 580.x. Zero host-RAM offloa
 7. **Lossless Speculative Decoding (GDN Rollback / EAGLE / Ternary DFlash-2)**:
    - **Bonsai 2.5**: Batch-2/4 `__half2` T-MAC verification with 83 MB async D2D GDN state snapshots (`~0.5 ms` rollback), supporting zero-training Adaptive Prompt Lookup (`--speculative`) and a trainable 47 MB Bottleneck EAGLE MTP head (`--eagle`, `~0.46 ms/draft`) with GPU softmax confidence gating (`--eagle-thresh`).
    - **Muse Glimmer 1.5**: Native 5-layer ternary `DFlash-2` parallel block drafter (`--dflash-draft`) with Dynamic Grouped Convolution, 2-Stage Exact Top-16 selection, and Q8 CandidateSelector Walk, running fully on GPU with zero host-RAM offload.
-8. **$O(N \log N)$ Fast BPE Tokenizer & Disk Pre-Pack Cache (`MG_PACK_CACHE`)**: Integer-ID doubly-linked-list + min-heap BPE encoder tokenizes 6.8K–30K prompts in `< 0.1 s` (380×+ faster than naive BPE). Optional `MG_PACK_CACHE` caches pre-packed Muse Glimmer weights on disk for faster service restarts.
+8. **$O(N \log N)$ Fast BPE Tokenizer & Disk Pre-Pack Cache (`MG_PACK_CACHE`)**: Integer-ID doubly-linked-list + min-heap BPE encoder tokenizes 6.8K–30K prompts in `< 0.1 s` (380×+ faster than naive BPE). Optional `MG_PACK_CACHE` caches pre-packed Muse Glimmer / Loyal Puli weights on disk for faster service restarts.
+9. **Column-Major Pos/Neg 16-Entry LUT for `TQ1_G` (`puli_ops.cu`)**: Repacks 58-byte `GGML_TYPE_TQ1_G` (256 weights, 16 sub-group 2-bit gains, 2 block scales) into zero-overhead Column-Major `[K/128, M]` `pos/neg` bitmasks (`w_lo`, `w_hi`, `meta`) and automatically unpermutes `GGML_ROPE_TYPE_NORM → NEOX` rows on `attn_q`/`attn_k` at load time (zero runtime cost), reaching **421.7 GB/s** on MLP projections and **451.6 GB/s** on `Q4_1` LM Head with **0 bytes register spill**.
 
 ---
 
@@ -99,13 +115,14 @@ cargo test --lib --no-default-features
 
 ## Model Acquisition
 
-This engine auto-detects model architecture from GGUF metadata (`qwen35` / `muse_glimmer`):
+This engine auto-detects model architecture from GGUF metadata (`qwen35` / `muse_glimmer` / `muse-glimmer`):
 
 - **Ternary-Bonsai-2.5-27B**: [`prism-ml/Ternary-Bonsai-2.5-27B-GGUF`](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF) (use the `PQ2_0` GGUF file, e.g. `Ternary-Bonsai-2.5-27B-Unlock.gguf`)
 - **Muse-Glimmer-1.5-30B + DFlash-2**: Pre-quantized `FWHT-512` `PQ2_0` / Hybrid-22-Q4 + STE-QAT GGUF & 3-value DFlash-2 draft weights on Hugging Face: [`Ryma/Muse-Glimmer-1.5-30B-p100-ternary-GGUF`](https://huggingface.co/Ryma/Muse-Glimmer-1.5-30B-p100-ternary-GGUF) (derived from `meta-models/Muse-Glimmer-1.5-30B` & `Muse-Glimmer-1.5-30B-assistant`, Apache 2.0):
   ```bash
   hf download Ryma/Muse-Glimmer-1.5-30B-p100-ternary-GGUF --local-dir ./models/muse-glimmer-p100
   ```
+- **Loyal-Puli-1.5-30B (`TQ1_G`, 7.6 GB)**: [`LoyalAI/Loyal-Puli-1.5-30B-GGUF`](https://huggingface.co/LoyalAI/Loyal-Puli-1.5-30B-GGUF) (`Loyal-Puli-1.5-30B-TQ1_G.gguf`; can be paired with the ternary `DFlash-2` draft file above for 42–45 tok/s up to 131K context). *Note: Loyal Puli 1.5 weights are governed by Loyal AI's No Anthropic License v1.0 (NAL); `p100-ternary-swar` automatically prints the required attribution banner and attaches `X-Model-Attribution: Powered by Loyal Puli 1.5 by Loyal (https://loyal.ai)` to API responses.*
 
 Pass the model path via `--model /path/to/model.gguf` or environment variable `BONSAI_MODEL_PATH`.
 
@@ -151,6 +168,15 @@ Pass the model path via `--model /path/to/model.gguf` or environment variable `B
   --attn-q8 --max-ctx 32768 \
   --prompt "Write a clean Python function is_prime(n) with docstring." \
   --max-tokens 256
+
+# --- Loyal-Puli-1.5-30B (TQ1_G, 7.6 GB) + Ternary DFlash-2 (up to 131K context!) ---
+./target/release/bonsai_cli \
+  --model /path/to/Loyal-Puli-1.5-30B-TQ1_G.gguf \
+  --dflash-draft /path/to/Muse-Glimmer-1.5-30B-assistant-PQ2_0-fwht512-mlp3-denseF16.gguf \
+  --dflash-block 4 --dflash-verify 3 \
+  --max-ctx 131072 \
+  --prompt "Write a concise Python function is_prime(n) with edge cases handled." \
+  --max-tokens 256
 ```
 
 ### 2. OpenAI-Compatible API Server (`ternary-swar-server`)
@@ -182,6 +208,18 @@ MG_PACK_CACHE=/path/to/cache/muse_glimmer_q8.mgcache \
   --host 0.0.0.0 --port 8080 \
   --attn-q8 --max-ctx 32768 \
   --think-mode passthrough \
+  --max-queue 8 --queue-timeout 60 --request-timeout 300
+
+# --- Loyal-Puli-1.5-30B (TQ1_G) + Ternary DFlash-2 (64K–131K, Zero RAM Offload) ---
+MG_PACK_CACHE=/path/to/cache/loyal_puli_tq1g.mgpl4 \
+./target/release/ternary-swar-server \
+  --model /path/to/Loyal-Puli-1.5-30B-TQ1_G.gguf \
+  --dflash-draft /path/to/Muse-Glimmer-1.5-30B-assistant-PQ2_0-fwht512-mlp3-denseF16.gguf \
+  --dflash-block 4 --dflash-verify 3 \
+  --model-name loyal-puli-1.5-30b-ternary \
+  --host 0.0.0.0 --port 8080 \
+  --max-ctx 65536 \
+  --enable-thinking --think-mode split \
   --max-queue 8 --queue-timeout 60 --request-timeout 300
 ```
 
@@ -268,6 +306,7 @@ python tests/test_openai_compat.py --base-url http://127.0.0.1:8080/v1
 Systemd unit templates are provided at:
 - [deploy/ternary-swar-server.service](deploy/ternary-swar-server.service) (Bonsai 2.5 27B)
 - [deploy/ternary-swar-server-muse-glimmer.service](deploy/ternary-swar-server-muse-glimmer.service) (Muse Glimmer 1.5 30B + DFlash-2, 32K)
+- [deploy/ternary-swar-server-loyal-puli.service](deploy/ternary-swar-server-loyal-puli.service) (Loyal Puli 1.5 30B `TQ1_G` + DFlash-2, 64K / up to 131K)
 
 ---
 
@@ -312,7 +351,8 @@ p100-ternary-swar/
 │       ├── prefill_kernels.cu              # Hybrid chunked prefill + FlashAttention
 │       ├── eagle_kernels.cu                # Bottleneck EAGLE MTP kernels
 │       ├── muse_glimmer_ops.cu             # Muse Glimmer FWHT-512, Q4/Q8, Sliding/NoPE Attn
-│       └── dflash2_ops.cu                  # Outer-Product v2, Split-KV Verify, DFlash-2 kernels
+│       ├── dflash2_ops.cu                  # Outer-Product v2, Split-KV Verify, DFlash-2 kernels
+│       └── puli_ops.cu                     # Loyal Puli 1.5 TQ1_G Column-Major LUT16, Q4_1 & FWHT-512
 ├── src/
 │   ├── gguf.rs                             # Zero-copy GGUF parser & PQ2_0 / T-MAC parallel packer
 │   ├── model.rs                            # 64-layer Qwen3.5/Bonsai GPU engine + GDN rollback + EAGLE
@@ -329,7 +369,8 @@ p100-ternary-swar/
 │   └── train_eagle.py                      # Single-P100 EAGLE draft head distillation script
 ├── deploy/
 │   ├── ternary-swar-server.service
-│   └── ternary-swar-server-muse-glimmer.service
+│   ├── ternary-swar-server-muse-glimmer.service
+│   └── ternary-swar-server-loyal-puli.service
 └── tests/
     ├── correctness.rs                      # CUDA kernel integer/FP32 exactness tests
     └── test_openai_compat.py               # End-to-end OpenAI Python SDK test suite

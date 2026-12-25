@@ -63,6 +63,7 @@ fn main() {
     println!("cargo:rerun-if-changed=cuda/src/eagle_kernels.cu");
     println!("cargo:rerun-if-changed=cuda/src/muse_glimmer_ops.cu");
     println!("cargo:rerun-if-changed=cuda/src/dflash2_ops.cu");
+    println!("cargo:rerun-if-changed=cuda/src/puli_ops.cu");
     println!("cargo:rerun-if-changed=cuda/src/bench_cublas.cu");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
@@ -82,6 +83,7 @@ fn main() {
         ("cuda/src/eagle_kernels.cu", "eagle_kernels.o"),
         ("cuda/src/muse_glimmer_ops.cu", "muse_glimmer_ops.o"),
         ("cuda/src/dflash2_ops.cu", "dflash2_ops.o"),
+        ("cuda/src/puli_ops.cu", "puli_ops.o"),
         ("cuda/src/bench_cublas.cu", "bench_cublas.o"),
     ];
 

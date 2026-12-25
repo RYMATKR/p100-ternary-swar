@@ -4,7 +4,7 @@
 
 **NVIDIA Tesla P100（16 GB HBM2, Pascal `sm_60`, Tensor Core 非搭載・`__dp4a` 非搭載）** の性能を極限まで引き出すためにゼロから設計・実装した、**RAM 退避ゼロ（100% VRAM 常駐）の Rust + CUDA 製 3 値（1.58-bit）LLM 推論エンジン**および **OpenAI 互換 API サーバー**です。
 
-2016 年製 Tesla P100 単機上で、**27B〜30B クラスの最新モデル 2 系統**を高速に動作させます：
+2016 年製 Tesla P100 単機上で、**27B〜30B クラスの最新 3 値モデル 3 構成**を高速に動作させます：
 
 ### 1. `Ternary-Bonsai-2.5-27B`（64 層 Qwen3.5 ハイブリッド: 48 層 GDN SSM + 16 層 Full Attention）
 - **短文 Decode（Batch=1, Greedy）**: **`55.98 tok/s`**（公式 `llama.cpp-prism` 比 **2.20 倍**）
@@ -16,6 +16,11 @@
 - **並列ブロック投機 Decode（`blk=4, vk=3`, CUDA Graph）**: CLI **`53.06 tok/s`** / OpenAI SSE **`56.84 tok/s`**（単体比 **1.87 倍**・**100% ビット一致の無劣化検証**）
 - **長文 Chunked Prefill & RAM 退避ゼロ**: **`149.1 tok/s`**（逐次比 **9.15 倍**）、32K コンテキスト常駐で **`15.5 GiB / 16 GiB` VRAM**・**ホスト RAM `330 MiB`（Swap `0`）**
 - **実用タスク高速応答**: 厳密ツール JSON **`43.93 tok/s`**、思考あり（`to=self`）**`42.70 tok/s`**、6.8K 長文マルチターン **`33.04 tok/s`**（NIAH 100% 正答・$O(N \log N)$ 高速 BPE により 6.8K プロンプトを `< 0.1 秒` でトークン化）
+
+### 3. `Loyal-Puli-1.5-30B`（`TQ1_G`, 7.6 GB）+ 3 値 `DFlash-2`（**131K フルコンテキスト** 16 GB 単機完結）
+- **GGML `TQ1_G`（type 144）**・`Q4_1`・`Q8_0`・Per-channel `in_scale` `FWHT-512` にネイティブ対応。自作 **Column-Major Pos/Neg 16-entry LUT** カーネル（MLP で最大 **`421.7 GB/s`**、全 18 カーネル **`0 bytes spill`**）を搭載
+- **単体 Decode `31.6〜32.1 tok/s`** / Prefill **`123.0 tok/s`**、自作 3 値 `DFlash-2`（`blk=4, vk=3`）併用で **`41.92〜44.65 tok/s`**（受理率 **75.3〜88.9%**・**100% ビット一致**）
+- モデル最大長の **131,072 トークン（131K）** を RAM 退避ゼロで単機 P100 16GB に完全収容（単体 **`11.06 GiB`** / DFlash-2 併用 **`約 13.0 GiB`**、ホスト RAM `282 MiB`、Swap `0`）。NAL 第 10 条クレジット表示・`X-Model-Attribution` ヘッダを自動付与
 
 ### 共通 OpenAI 互換 API サーバー
 - **Rust ネイティブ OpenAI 互換 API サーバー（`ternary-swar-server`, 約 3.7 MB）**: SSE ストリーミング、UTF-8 文字化け防止、マルチターン Prefix KV/GDN キャッシュ再利用、`temperature`/`top_p` サンプリング、`<think>` および Muse Glimmer `to=self` の `split`/`strip` 分離フィルタ、FIFO キュー＆OpenAI エラー JSON 完備
@@ -57,6 +62,16 @@ Ubuntu 24.04 / CUDA 12.6 / ドライバ 580 系で計測。全構成で **ホス
 | 長文 Chunked Prefill (4K〜6.7K) | 約 16.3 tok/s *(逐次)* | **`149.1 tok/s`** | 逐次比 **9.15 倍**（6.7K 高速 BPE 処理 `0.14 秒`） |
 | 6.8K 長文マルチターン (`cache_hit=6,734`) | — | **`33.04 tok/s`** *(冷却時)* / **`23.19 tok/s`** *(連続負荷時)* | 総応答 **`3.58 秒`**・NIAH 100% 正答（2.4K / 4.4K / 6.7K） |
 
+### `Loyal-Puli-1.5-30B`（`TQ1_G`, 7.6 GB）+ 3 値 `DFlash-2`（**64K〜131K フルコンテキスト**・100% VRAM 常駐）
+
+公式 3 値 QAT モデル（`LoyalAI/Loyal-Puli-1.5-30B-GGUF`）を Column-Major Pos/Neg 16-entry LUT カーネル（`puli_ops.cu`）で実行。**131K フルコンテキスト** で単体 **VRAM `11,059 / 16,384 MiB`**（ホスト RAM `282 MiB`、Swap `0`）、3 値 DFlash-2 併用でも **VRAM `約 13.0 GiB`** に余裕で収容。
+
+| 評価項目 | 単体 (Batch=1) | **`+ DFlash-2` (`blk=4, vk=3`)** | 備考・品質 |
+|---|---:|---:|---|
+| 日本語 QA + Python (`is_prime`, 32K) | **`32.08 tok/s`** (`31.17 ms/tok`) | — | Prefill **`122.96 tok/s`**・日本語・コードとも高精度 |
+| Python コード + 計算量解説 (**131K ctx**) | **`31.57 tok/s`** (`31.68 ms/tok`) | **`41.92 tok/s`** (`23.86 ms/tok`) | 受理率 **75.3%** (`3.27 tok/step`)・**100% ビット一致** |
+| 厳密ツール呼び出し JSON (32K) | — | **`44.65 tok/s`** (`22.40 ms/tok`) | 受理率 **88.9%** (`3.50 tok/step`)・1 行厳密 JSON 出力 |
+
 ---
 
 ## 主な技術的特徴
@@ -77,7 +92,9 @@ Ubuntu 24.04 / CUDA 12.6 / ドライバ 580 系で計測。全構成で **ホス
    - **Bonsai 2.5**: Batch-2/4 `__half2` T-MAC 検証＋83 MB 非同期 D2D GDN スナップショット（`~0.5 ms` ロールバック）。追加重み不要の Adaptive Prompt Lookup（`--speculative`）と、P100 単機蒸留可能な 47 MB Bottleneck EAGLE ヘッド（`--eagle`）＋ GPU Softmax 確信度ゲーティング（`--eagle-thresh`）に対応。
    - **Muse Glimmer 1.5**: 5 層 3 値 `DFlash-2` 並列ブロックドラフター（`--dflash-draft`）を完全 GPU 実装（Dynamic Grouped Conv、2 段階厳密 Top-16 選択、Q8 CandidateSelector Walk）。
 8. **$O(N \log N)$ 高速 BPE トークナイザー & プリパックキャッシュ（`MG_PACK_CACHE`）**:
-   - 整数 ID 二重連結リスト＋最小ヒープによる $O(N \log N)$ BPE エンコーダで 6.8K〜30K プロンプトを `< 0.1 秒` で処理（素朴 BPE 比 380 倍以上高速化）。`MG_PACK_CACHE` を設定するとパック済み重みをディスクキャッシュし、再起動時間を短縮できます。
+   - 整数 ID 二重連結リスト＋最小ヒープによる $O(N \log N)$ BPE エンコーダで 6.8K〜30K プロンプトを `< 0.1 秒` で処理（素朴 BPE 比 380 倍以上高速化）。`MG_PACK_CACHE` を設定するとパック済み Muse Glimmer / Loyal Puli 重みをディスクキャッシュし、再起動時間を大幅に短縮できます。
+9. **Column-Major Pos/Neg 16-Entry LUT による `TQ1_G` 超高速推論（`puli_ops.cu`）**:
+   - 58 バイトの `GGML_TYPE_TQ1_G` ブロック（256 重み・16 サブグループ 2-bit ゲイン・2 ブロックスケール）を VRAM 増量ゼロのまま Column-Major `[K/128, M]` の `pos/neg` ビットマスク（`w_lo`, `w_hi`, `meta`）へ再パックし、ロード時に `attn_q`/`attn_k` の `GGML_ROPE_TYPE_NORM → NEOX` 行順復元を 0 コスト実施。MLP で **`421.7 GB/s`**、`Q4_1` LM Head で **`451.6 GB/s`**、全 18 カーネル **`0 bytes spill`** を達成。
 
 ---
 
@@ -106,13 +123,14 @@ cargo test --lib --no-default-features
 
 ## モデルの入手
 
-GGUF メタデータからアーキテクチャ（`qwen35` / `muse_glimmer`）を自動判別してロードします：
+GGUF メタデータからアーキテクチャ（`qwen35` / `muse_glimmer` / `muse-glimmer`）を自動判別してロードします：
 
 - **Ternary-Bonsai-2.5-27B**: [`prism-ml/Ternary-Bonsai-2.5-27B-GGUF`](https://huggingface.co/prism-ml/Ternary-Bonsai-2.5-27B-GGUF)（`PQ2_0` 形式、例: `Ternary-Bonsai-2.5-27B-Unlock.gguf`）
 - **Muse-Glimmer-1.5-30B + DFlash-2**: 量子化済み `FWHT-512` `PQ2_0` / ハイブリッド 22 層保護 + STE-QAT 本体 GGUF および 3 値 DFlash-2 ドラフトモデルを Hugging Face にて公開しています: [`Ryma/Muse-Glimmer-1.5-30B-p100-ternary-GGUF`](https://huggingface.co/Ryma/Muse-Glimmer-1.5-30B-p100-ternary-GGUF)（`meta-models/Muse-Glimmer-1.5-30B` / `Muse-Glimmer-1.5-30B-assistant` 派生、Apache 2.0）:
   ```bash
   hf download Ryma/Muse-Glimmer-1.5-30B-p100-ternary-GGUF --local-dir ./models/muse-glimmer-p100
   ```
+- **Loyal-Puli-1.5-30B（`TQ1_G`, 7.6 GB）**: [`LoyalAI/Loyal-Puli-1.5-30B-GGUF`](https://huggingface.co/LoyalAI/Loyal-Puli-1.5-30B-GGUF)（`Loyal-Puli-1.5-30B-TQ1_G.gguf`、上記 3 値 `DFlash-2` ドラフトとそのまま併用可能で 131K・42〜45 tok/s を実現）。※ Loyal Puli 1.5 のモデル重みは Loyal AI の No Anthropic License v1.0（NAL）が適用されます。本エンジンは起動バナーおよび API レスポンスヘッダ `X-Model-Attribution: Powered by Loyal Puli 1.5 by Loyal (https://loyal.ai)` を自動付与します。
 
 モデルパスは `--model /path/to/model.gguf` または環境変数 `BONSAI_MODEL_PATH` で指定します。
 
@@ -158,6 +176,15 @@ GGUF メタデータからアーキテクチャ（`qwen35` / `muse_glimmer`）�
   --attn-q8 --max-ctx 32768 \
   --prompt "Write a clean Python function is_prime(n) with docstring." \
   --max-tokens 256
+
+# --- Loyal-Puli-1.5-30B (TQ1_G, 7.6 GB) + 3 値 DFlash-2（最大 131K コンテキスト！） ---
+./target/release/bonsai_cli \
+  --model /path/to/Loyal-Puli-1.5-30B-TQ1_G.gguf \
+  --dflash-draft /path/to/Muse-Glimmer-1.5-30B-assistant-PQ2_0-fwht512-mlp3-denseF16.gguf \
+  --dflash-block 4 --dflash-verify 3 \
+  --max-ctx 131072 \
+  --prompt "Write a concise Python function is_prime(n) with edge cases handled." \
+  --max-tokens 256
 ```
 
 ### 2. OpenAI 互換 API サーバー（`ternary-swar-server`）
@@ -189,6 +216,18 @@ MG_PACK_CACHE=/path/to/cache/muse_glimmer_q8.mgcache \
   --host 0.0.0.0 --port 8080 \
   --attn-q8 --max-ctx 32768 \
   --think-mode passthrough \
+  --max-queue 8 --queue-timeout 60 --request-timeout 300
+
+# --- Loyal-Puli-1.5-30B (TQ1_G) + 3 値 DFlash-2（64K〜131K・RAM 退避ゼロ） ---
+MG_PACK_CACHE=/path/to/cache/loyal_puli_tq1g.mgpl4 \
+./target/release/ternary-swar-server \
+  --model /path/to/Loyal-Puli-1.5-30B-TQ1_G.gguf \
+  --dflash-draft /path/to/Muse-Glimmer-1.5-30B-assistant-PQ2_0-fwht512-mlp3-denseF16.gguf \
+  --dflash-block 4 --dflash-verify 3 \
+  --model-name loyal-puli-1.5-30b-ternary \
+  --host 0.0.0.0 --port 8080 \
+  --max-ctx 65536 \
+  --enable-thinking --think-mode split \
   --max-queue 8 --queue-timeout 60 --request-timeout 300
 ```
 
@@ -271,6 +310,7 @@ python tests/test_openai_compat.py --base-url http://127.0.0.1:8080/v1
 常駐運用用の systemd ユニット雛形：
 - [deploy/ternary-swar-server.service](deploy/ternary-swar-server.service)（Bonsai 2.5 27B）
 - [deploy/ternary-swar-server-muse-glimmer.service](deploy/ternary-swar-server-muse-glimmer.service)（Muse Glimmer 1.5 30B + DFlash-2, 32K）
+- [deploy/ternary-swar-server-loyal-puli.service](deploy/ternary-swar-server-loyal-puli.service)（Loyal Puli 1.5 30B `TQ1_G` + DFlash-2, 64K / 最大 131K）
 
 ---
 
@@ -313,7 +353,8 @@ p100-ternary-swar/
 │       ├── prefill_kernels.cu              # Hybrid Chunked Prefill + FlashAttention
 │       ├── eagle_kernels.cu                # Bottleneck EAGLE MTP カーネル
 │       ├── muse_glimmer_ops.cu             # Muse Glimmer FWHT-512, Q4/Q8, Sliding/NoPE Attn
-│       └── dflash2_ops.cu                  # Outer-Product v2, Split-KV Verify, DFlash-2 カーネル
+│       ├── dflash2_ops.cu                  # Outer-Product v2, Split-KV Verify, DFlash-2 カーネル
+│       └── puli_ops.cu                     # Loyal Puli 1.5 TQ1_G Column-Major LUT16, Q4_1 & FWHT-512
 ├── src/
 │   ├── gguf.rs                             # ゼロコピー GGUF パーサー & PQ2_0 / T-MAC 並列パッカー
 │   ├── model.rs                            # 64 層 Qwen3.5/Bonsai GPU エンジン + GDN ロールバック + EAGLE
@@ -330,7 +371,8 @@ p100-ternary-swar/
 │   └── train_eagle.py                      # P100 単機 EAGLE ドラフトヘッド蒸留スクリプト
 ├── deploy/
 │   ├── ternary-swar-server.service
-│   └── ternary-swar-server-muse-glimmer.service
+│   ├── ternary-swar-server-muse-glimmer.service
+│   └── ternary-swar-server-loyal-puli.service
 └── tests/
     ├── correctness.rs                      # CUDA カーネル整数/FP32 厳密一致テスト
     └── test_openai_compat.py               # OpenAI Python SDK エンドツーエンド疎通テスト

@@ -1,11 +1,11 @@
 [package]
 name = "p100-ternary-swar"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/RYMATKR/p100-ternary-swar"
-description = "Zero-RAM-offload Rust + CUDA ternary (1.58-bit) LLM inference engine and OpenAI-compatible API server for NVIDIA Tesla P100 (sm_60) supporting Bonsai 2.5 27B and Muse Glimmer 1.5 30B + DFlash-2"
+description = "Zero-RAM-offload Rust + CUDA ternary (1.58-bit) LLM inference engine and OpenAI-compatible API server for NVIDIA Tesla P100 (sm_60) supporting Bonsai 2.5 27B, Muse Glimmer 1.5 30B + DFlash-2, and Loyal Puli 1.5 30B (TQ1_G)"
 keywords = ["llm", "cuda", "ternary", "inference", "p100"]
 categories = ["science", "command-line-utilities", "web-programming::http-server"]
 

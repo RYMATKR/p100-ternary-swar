@@ -1148,6 +1148,119 @@ extern "C" {
         n_vocab: c_int,
         d_out_tokens: *mut c_int,
     ) -> c_int;
+
+    // Loyal Puli 1.5 (TQ1_G + Q4_1 + per-channel in_scale FWHT-512) CUDA オペレータ群
+    pub fn puli_scale_fwht512_batch_f32(
+        d_x: *const f32,
+        d_in_scale: *const f32,
+        d_out: *mut f32,
+        b: c_int,
+        n: c_int,
+    ) -> c_int;
+    pub fn puli_scale_fwht512_to_f16_batch(
+        d_x: *const f32,
+        d_in_scale: *const f32,
+        d_out_f16: *mut u16,
+        b: c_int,
+        n: c_int,
+    ) -> c_int;
+    pub fn puli_swiglu_scale_fwht512_batch_f32(
+        d_gate: *const f32,
+        d_up: *const f32,
+        d_in_scale: *const f32,
+        d_out: *mut f32,
+        b: c_int,
+        n_ff: c_int,
+    ) -> c_int;
+    pub fn puli_swiglu_scale_fwht512_to_f16_batch(
+        d_gate: *const f32,
+        d_up: *const f32,
+        d_in_scale: *const f32,
+        d_out_f16: *mut u16,
+        b: c_int,
+        n_ff: c_int,
+    ) -> c_int;
+    pub fn puli_tq1g_gemv_f32(
+        d_w_lo: *const u32,
+        d_w_hi: *const u32,
+        d_meta: *const u32,
+        d_x: *const f32,
+        d_y: *mut f32,
+        m: c_int,
+        k: c_int,
+    ) -> c_int;
+    pub fn puli_tq1g_batch_gemv_f32(
+        d_w_lo: *const u32,
+        d_w_hi: *const u32,
+        d_meta: *const u32,
+        d_x_batch: *const f32,
+        d_y_batch: *mut f32,
+        b: c_int,
+        m: c_int,
+        k: c_int,
+    ) -> c_int;
+    pub fn puli_tq1g_gemm_f32(
+        d_w_lo: *const u32,
+        d_w_hi: *const u32,
+        d_meta: *const u32,
+        d_x_f16: *const u16,
+        d_w_f16_tmp: *mut u16,
+        d_y_f16_tmp: *mut u16,
+        d_y_f32: *mut f32,
+        b: c_int,
+        m: c_int,
+        k: c_int,
+        max_tile_m: c_int,
+        use_fp32_accum: c_int,
+    ) -> c_int;
+    pub fn puli_q4_1_gemv_f32(
+        d_q_data: *const u32,
+        d_dm: *const u32,
+        d_x: *const f32,
+        d_y: *mut f32,
+        m: c_int,
+        k: c_int,
+    ) -> c_int;
+    pub fn puli_q4_1_batch_gemv_f32(
+        d_q_data: *const u32,
+        d_dm: *const u32,
+        d_x_batch: *const f32,
+        d_y_batch: *mut f32,
+        b: c_int,
+        m: c_int,
+        k: c_int,
+    ) -> c_int;
+    pub fn puli_q4_1_gemm_f32(
+        d_q_data: *const u32,
+        d_dm: *const u32,
+        d_x_f16: *const u16,
+        d_w_f16_tmp: *mut u16,
+        d_y_f16_tmp: *mut u16,
+        d_y_f32: *mut f32,
+        b: c_int,
+        m: c_int,
+        k: c_int,
+        max_tile_m: c_int,
+        use_fp32_accum: c_int,
+    ) -> c_int;
+    pub fn puli_q4_1_embd_rot_norm_batch(
+        d_embd_q: *const u32,
+        d_embd_dm: *const u32,
+        d_embd_in_scale: *const f32,
+        d_tokens: *const c_int,
+        d_out: *mut f32,
+        b: c_int,
+        k: c_int,
+        eps: f32,
+    ) -> c_int;
+    pub fn puli_pack_strided_f32(
+        d_src: *const f32,
+        d_dst: *mut f32,
+        b: c_int,
+        m: c_int,
+        dst_offset: c_int,
+        dst_stride: c_int,
+    ) -> c_int;
 }
 
 pub fn check_cuda(code: c_int, ctx: &str) -> Result<(), String> {

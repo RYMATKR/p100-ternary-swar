@@ -7,8 +7,12 @@ use std::path::Path;
 
 pub const GGML_TYPE_F32: u32 = 0;
 pub const GGML_TYPE_F16: u32 = 1;
+pub const GGML_TYPE_Q4_0: u32 = 2;
+pub const GGML_TYPE_Q4_1: u32 = 3;
+pub const GGML_TYPE_Q8_0: u32 = 8;
 pub const GGML_TYPE_Q2_0: u32 = 42;
 pub const GGML_TYPE_PQ2_0: u32 = 142;
+pub const GGML_TYPE_TQ1_G: u32 = 144;
 
 #[derive(Debug, Clone)]
 pub struct TensorInfo {
@@ -34,6 +38,7 @@ pub enum GgufValue {
     F64(f64),
     StrArray(Vec<String>),
     I32Array(Vec<i32>),
+    BoolArray(Vec<bool>),
     ArraySummary { elem_type: u32, len: u64 },
 }
 
@@ -128,6 +133,11 @@ impl<'a> Cursor<'a> {
                         | "qwen35.rope.dimension_sections"
                         | "muse_glimmer.layer_is_full"
                 );
+                let want_bool = matches!(
+                    keep_key,
+                    "muse-glimmer.attention.sliding_window_pattern"
+                        | "muse_glimmer.attention.sliding_window_pattern"
+                );
                 if elem_type == 8 {
                     if want_str {
                         let mut v = Vec::with_capacity(len as usize);
@@ -147,6 +157,12 @@ impl<'a> Cursor<'a> {
                         v.push(self.read_u32()? as i32);
                     }
                     return Ok(GgufValue::I32Array(v));
+                } else if elem_type == 7 && want_bool {
+                    let mut v = Vec::with_capacity(len as usize);
+                    for _ in 0..len {
+                        v.push(self.read_u8()? != 0);
+                    }
+                    return Ok(GgufValue::BoolArray(v));
                 } else {
                     let elem_sz = match elem_type {
                         0 | 1 | 7 => 1,
@@ -236,6 +252,13 @@ impl GgufFile {
             return Err(format!("tensor {} out of bounds", info.name));
         }
         Ok(&self.mmap[start..end])
+    }
+
+    pub fn get_bool_array(&self, key: &str) -> Option<&[bool]> {
+        match self.metadata.get(key) {
+            Some(GgufValue::BoolArray(v)) => Some(v.as_slice()),
+            _ => None,
+        }
     }
 
     pub fn read_f32_tensor(&self, name: &str) -> Result<Vec<f32>, String> {
@@ -886,5 +909,380 @@ impl PackedQ8Group32Weight {
             });
 
         Ok(Self { m, k, q_data, scales })
+    }
+
+    /// GGML 標準 Q8_0 (type 8, 34 bytes/block: f16 d + 32 x i8) をそのままロード
+    pub fn from_gguf_q8_0(gguf: &GgufFile, name: &str) -> Result<Self, String> {
+        Self::from_gguf_q8_0_opt(gguf, name, None)
+    }
+
+    /// GGML 標準 Q8_0 をロード (必要なら GGML_ROPE_TYPE_NORM interleaved 行順を NEOX half-split へ復元)
+    pub fn from_gguf_q8_0_opt(
+        gguf: &GgufFile,
+        name: &str,
+        unpermute_rope_head_dim: Option<usize>,
+    ) -> Result<Self, String> {
+        let info = gguf
+            .tensors
+            .get(name)
+            .ok_or_else(|| format!("tensor not found: {}", name))?;
+        if info.ttype != GGML_TYPE_Q8_0 {
+            return Err(format!("tensor {} is type {}, expected Q8_0 (8)", name, info.ttype));
+        }
+        if info.dims.len() != 2 {
+            return Err(format!("tensor {} must be 2D", name));
+        }
+        let k = info.dims[0] as usize;
+        let m = info.dims[1] as usize;
+        if k % 32 != 0 {
+            return Err(format!("tensor {} k={} not divisible by 32", name, k));
+        }
+        if let Some(hd) = unpermute_rope_head_dim {
+            if hd == 0 || hd % 2 != 0 || m % hd != 0 {
+                return Err(format!("invalid rope head_dim {} for m={} ({})", hd, m, name));
+            }
+        }
+        let groups_per_row = k / 32;
+        let words_per_row = k / 4;
+        let row_bytes = groups_per_row * 34;
+        let raw = gguf.tensor_bytes(info, m * row_bytes)?;
+
+        let mut q_data = vec![0u32; m * words_per_row];
+        let mut scales = vec![0u16; m * groups_per_row];
+
+        q_data
+            .par_chunks_mut(words_per_row)
+            .zip(scales.par_chunks_mut(groups_per_row))
+            .enumerate()
+            .for_each(|(dst_row, (q_row, s_row))| {
+                let src_row = match unpermute_rope_head_dim {
+                    Some(hd) => rope_norm_to_neox_src_row(dst_row, hd),
+                    None => dst_row,
+                };
+                let rbase = src_row * row_bytes;
+                for g in 0..groups_per_row {
+                    let b = &raw[rbase + g * 34..rbase + (g + 1) * 34];
+                    s_row[g] = u16::from_le_bytes([b[0], b[1]]);
+                    for w in 0..8 {
+                        let o = 2 + w * 4;
+                        q_row[g * 8 + w] = u32::from_le_bytes([b[o], b[o + 1], b[o + 2], b[o + 3]]);
+                    }
+                }
+            });
+
+        Ok(Self { m, k, q_data, scales })
+    }
+}
+
+/// Group-32 Q4_1 パック済み重み (Loyal Puli 1.5 Embedding / LM Head 用)
+/// q_data: [M, K / 8] (u32, 8 x u4 packed little-endian, 隣接順 0..31)
+/// dm    : [M, K / 32] (u32, low 16b = d_f16, high 16b = m_f16; w = q * d + m)
+#[derive(Debug, Clone)]
+pub struct PackedQ41Group32Weight {
+    pub m: usize,
+    pub k: usize,
+    pub q_data: Vec<u32>,
+    pub dm: Vec<u32>,
+}
+
+impl PackedQ41Group32Weight {
+    /// GGML 標準 Q4_1 (type 3, 20 bytes/block: f16 d + f16 m + qs[16]) を隣接順へ再パック
+    pub fn from_gguf_q4_1(gguf: &GgufFile, name: &str) -> Result<Self, String> {
+        let info = gguf
+            .tensors
+            .get(name)
+            .ok_or_else(|| format!("tensor not found: {}", name))?;
+        if info.ttype != GGML_TYPE_Q4_1 {
+            return Err(format!("tensor {} is type {}, expected Q4_1 (3)", name, info.ttype));
+        }
+        if info.dims.len() != 2 {
+            return Err(format!("tensor {} must be 2D", name));
+        }
+        let k = info.dims[0] as usize;
+        let m = info.dims[1] as usize;
+        if k % 32 != 0 {
+            return Err(format!("tensor {} k={} not divisible by 32", name, k));
+        }
+        let groups_per_row = k / 32;
+        let words_per_row = k / 8;
+        let row_bytes = groups_per_row * 20;
+        let raw = gguf.tensor_bytes(info, m * row_bytes)?;
+
+        let mut q_data = vec![0u32; m * words_per_row];
+        let mut dm = vec![0u32; m * groups_per_row];
+
+        q_data
+            .par_chunks_mut(words_per_row)
+            .zip(dm.par_chunks_mut(groups_per_row))
+            .enumerate()
+            .for_each(|(row, (q_row, dm_row))| {
+                let rbase = row * row_bytes;
+                for g in 0..groups_per_row {
+                    let b = &raw[rbase + g * 20..rbase + (g + 1) * 20];
+                    let d_bits = u16::from_le_bytes([b[0], b[1]]) as u32;
+                    let m_bits = u16::from_le_bytes([b[2], b[3]]) as u32;
+                    dm_row[g] = d_bits | (m_bits << 16);
+
+                    // GGML Q4_1: qs[j] の下位 nibble = 要素 j (0..15), 上位 nibble = 要素 j+16 (16..31)
+                    let qs = &b[4..20];
+                    let mut w0 = 0u32;
+                    let mut w1 = 0u32;
+                    let mut w2 = 0u32;
+                    let mut w3 = 0u32;
+                    for j in 0..8 {
+                        w0 |= ((qs[j] & 0x0F) as u32) << (j * 4);
+                        w1 |= ((qs[j + 8] & 0x0F) as u32) << (j * 4);
+                        w2 |= ((qs[j] >> 4) as u32) << (j * 4);
+                        w3 |= ((qs[j + 8] >> 4) as u32) << (j * 4);
+                    }
+                    q_row[g * 4 + 0] = w0;
+                    q_row[g * 4 + 1] = w1;
+                    q_row[g * 4 + 2] = w2;
+                    q_row[g * 4 + 3] = w3;
+                }
+            });
+
+        Ok(Self { m, k, q_data, dm })
+    }
+}
+
+/// Loyal Puli 1.5 TQ1_G (type 144, 58 bytes / 256 weights) を P100 向け Column-Major Pos/Neg 形式へ再パック
+/// w_lo: Column-Major [K / 128, M] × 4 x u32 (uint4: 前半 64 要素 = 4 サブグループ, low16=pos, high16=neg)
+/// w_hi: Column-Major [K / 128, M] × 4 x u32 (uint4: 後半 64 要素 = 4 サブグループ, low16=pos, high16=neg)
+/// meta: Column-Major [K / 128, M] u32 (low16 = 8x2bit gains, high16 = f16(2^((s-128)/24) * out_scale[row]))
+#[derive(Debug, Clone)]
+pub struct PackedTq1GWeight {
+    pub m: usize,
+    pub k: usize,
+    pub w_lo: Vec<u32>,
+    pub w_hi: Vec<u32>,
+    pub meta: Vec<u32>,
+}
+
+/// 58-byte block_tq1_g の 1 ブロック (256 weights) を 16-trit pos/neg マスク (16 x u32) + 2 x meta (2 x u32) へ厳密変換
+pub fn repack_tq1_g_block(blk: &[u8; 58], out_scale: f32) -> ([u32; 16], [u32; 2]) {
+    const POW3: [u8; 5] = [1, 3, 9, 27, 81];
+    let qs = &blk[0..48];
+    let qh = &blk[48..52];
+    let g = &blk[52..56];
+    let s = &blk[56..58];
+
+    let mut trits4 = [0u32; 16];
+    for c in 0..16 {
+        let mut pos_mask: u32 = 0;
+        let mut neg_mask: u32 = 0;
+        for j in 0..16 {
+            let q: u8 = if c < 10 {
+                qs[16 * (c % 2) + j].wrapping_mul(POW3[c / 2])
+            } else if c < 15 {
+                qs[32 + j].wrapping_mul(POW3[c - 10])
+            } else {
+                qh[j % 4].wrapping_mul(POW3[j / 4])
+            };
+            let d = (((q as u16) * 3) >> 8) as u8; // 0 -> -1, 1 -> 0, 2 -> +1
+            if d == 2 {
+                pos_mask |= 1u32 << j;
+            } else if d == 0 {
+                neg_mask |= 1u32 << j;
+            }
+        }
+        trits4[c] = pos_mask | (neg_mask << 16);
+    }
+
+    let mut meta = [0u32; 2];
+    for h in 0..2 {
+        let gains16 = u16::from_le_bytes([g[h * 2], g[h * 2 + 1]]) as u32;
+        let sc = 2.0f32.powf((s[h] as f32 - 128.0) / 24.0) * out_scale;
+        let sc_bits = f16::from_f32(sc).to_bits() as u32;
+        meta[h] = gains16 | (sc_bits << 16);
+    }
+    (trits4, meta)
+}
+
+/// GGML_ROPE_TYPE_NORM (interleaved: [r0,i0,r1,i1,...]) の行順から
+/// NEOX (half-split: [r0,r1,...,i0,i1,...]) の出力行 `dst_row` に対応する GGUF 元行を返す
+#[inline]
+pub fn rope_norm_to_neox_src_row(dst_row: usize, head_dim: usize) -> usize {
+    let half = head_dim / 2;
+    let h = dst_row / head_dim;
+    let d = dst_row % head_dim;
+    if d < half {
+        h * head_dim + 2 * d
+    } else {
+        h * head_dim + 2 * (d - half) + 1
+    }
+}
+
+impl PackedTq1GWeight {
+    pub fn from_gguf_tq1_g(
+        gguf: &GgufFile,
+        weight_name: &str,
+        out_scale_name: Option<&str>,
+    ) -> Result<Self, String> {
+        Self::from_gguf_tq1_g_opt(gguf, weight_name, out_scale_name, None)
+    }
+
+    pub fn from_gguf_tq1_g_opt(
+        gguf: &GgufFile,
+        weight_name: &str,
+        out_scale_name: Option<&str>,
+        unpermute_rope_head_dim: Option<usize>,
+    ) -> Result<Self, String> {
+        let info = gguf
+            .tensors
+            .get(weight_name)
+            .ok_or_else(|| format!("tensor not found: {}", weight_name))?;
+        if info.ttype != GGML_TYPE_TQ1_G {
+            return Err(format!(
+                "tensor {} is type {}, expected TQ1_G (144)",
+                weight_name, info.ttype
+            ));
+        }
+        if info.dims.len() != 2 {
+            return Err(format!("tensor {} must be 2D", weight_name));
+        }
+        let k = info.dims[0] as usize;
+        let m = info.dims[1] as usize;
+        if k % 256 != 0 {
+            return Err(format!("tensor {} k={} not divisible by 256", weight_name, k));
+        }
+        if let Some(hd) = unpermute_rope_head_dim {
+            if hd == 0 || hd % 2 != 0 || m % hd != 0 {
+                return Err(format!("invalid rope head_dim {} for m={} ({})", hd, m, weight_name));
+            }
+        }
+        let out_scales: Option<Vec<f32>> = match out_scale_name {
+            Some(sname) if gguf.tensors.contains_key(sname) => Some(gguf.read_f32_tensor(sname)?),
+            _ => None,
+        };
+        if let Some(ref os) = out_scales {
+            if os.len() != m {
+                return Err(format!(
+                    "out_scale len {} != m {} for {}",
+                    os.len(),
+                    m,
+                    weight_name
+                ));
+            }
+        }
+
+        let nb_per_row = k / 256;
+        let row_bytes = nb_per_row * 58;
+        let raw = gguf.tensor_bytes(info, m * row_bytes)?;
+
+        let num_groups = k / 128; // = nb_per_row * 2
+        let mut w_lo = vec![0u32; num_groups * m * 4];
+        let mut w_hi = vec![0u32; num_groups * m * 4];
+        let mut meta = vec![0u32; num_groups * m];
+
+        // 256要素ブロック単位 (2グループ分) で完全並列 Column-Major 生成 (追加メモリ0・転置不要!)
+        w_lo.par_chunks_mut(2 * m * 4)
+            .zip(w_hi.par_chunks_mut(2 * m * 4))
+            .zip(meta.par_chunks_mut(2 * m))
+            .enumerate()
+            .for_each(|(b_idx, ((lo_2g, hi_2g), meta_2g))| {
+                for dst_row in 0..m {
+                    let src_row = match unpermute_rope_head_dim {
+                        Some(hd) => rope_norm_to_neox_src_row(dst_row, hd),
+                        None => dst_row,
+                    };
+                    let off = src_row * row_bytes + b_idx * 58;
+                    let blk: &[u8; 58] = raw[off..off + 58].try_into().unwrap();
+                    let os = out_scales.as_ref().map_or(1.0f32, |v| v[src_row]);
+                    let (t16, m2) = repack_tq1_g_block(blk, os);
+
+                    // Group 0 (要素 0..127)
+                    let o0 = dst_row * 4;
+                    lo_2g[o0..o0 + 4].copy_from_slice(&t16[0..4]);
+                    hi_2g[o0..o0 + 4].copy_from_slice(&t16[4..8]);
+                    meta_2g[dst_row] = m2[0];
+
+                    // Group 1 (要素 128..255)
+                    let o1 = (m + dst_row) * 4;
+                    lo_2g[o1..o1 + 4].copy_from_slice(&t16[8..12]);
+                    hi_2g[o1..o1 + 4].copy_from_slice(&t16[12..16]);
+                    meta_2g[m + dst_row] = m2[1];
+                }
+            });
+
+        Ok(Self { m, k, w_lo, w_hi, meta })
+    }
+}
+
+#[cfg(test)]
+mod puli_pack_tests {
+    use super::*;
+
+    #[test]
+    fn test_repack_tq1_g_block_matches_reference_dequant() {
+        let mut trits = [0u8; 256];
+        for i in 0..256 {
+            trits[i] = ((i * 7 + 3) % 3) as u8;
+        }
+        let mut blk = [0u8; 58];
+        for j in 0..32 {
+            let mut v = 0u32;
+            for n in 0..5 {
+                v = v * 3 + trits[32 * n + j] as u32;
+            }
+            blk[j] = ((v * 256 + 242) / 243) as u8;
+        }
+        for j in 0..16 {
+            let mut v = 0u32;
+            for n in 0..5 {
+                v = v * 3 + trits[160 + 16 * n + j] as u32;
+            }
+            blk[32 + j] = ((v * 256 + 242) / 243) as u8;
+        }
+        for j in 0..4 {
+            let mut v = 0u32;
+            for n in 0..4 {
+                v = v * 3 + trits[240 + 4 * n + j] as u32;
+            }
+            blk[48 + j] = ((v * 256 + 80) / 81) as u8;
+        }
+        blk[52] = 0b11_10_01_00;
+        blk[53] = 0b00_01_10_11;
+        blk[54] = 0b01_01_10_10;
+        blk[55] = 0b11_00_11_00;
+        blk[56] = 104; // 0.5
+        blk[57] = 152; // 2.0
+
+        let out_scale = 1.25f32;
+        let (t16, m2) = repack_tq1_g_block(&blk, out_scale);
+
+        for c in 0..16 {
+            let w = t16[c];
+            for j in 0..16 {
+                let pos = ((w >> j) & 1) as i8;
+                let neg = ((w >> (16 + j)) & 1) as i8;
+                assert!(!(pos == 1 && neg == 1), "pos and neg both set at c={}, j={}", c, j);
+                let got = (pos - neg + 1) as u8;
+                let idx = c * 16 + j;
+                assert_eq!(got, trits[idx], "trit mismatch at idx={}", idx);
+            }
+        }
+        for c in 0..16 {
+            let h = c / 8;
+            let expected_g = (blk[52 + c / 4] >> (2 * (c % 4))) & 3;
+            let got_g = ((m2[h] >> (2 * (c % 8))) & 3) as u8;
+            assert_eq!(got_g, expected_g, "gain mismatch at c={}", c);
+        }
+        let sc0 = f16::from_bits((m2[0] >> 16) as u16).to_f32();
+        let sc1 = f16::from_bits((m2[1] >> 16) as u16).to_f32();
+        assert!((sc0 - 0.5 * out_scale).abs() < 1e-3);
+        assert!((sc1 - 2.0 * out_scale).abs() < 1e-3);
+    }
+
+    #[test]
+    fn test_rope_norm_to_neox_src_row() {
+        assert_eq!(rope_norm_to_neox_src_row(0, 128), 0);
+        assert_eq!(rope_norm_to_neox_src_row(1, 128), 2);
+        assert_eq!(rope_norm_to_neox_src_row(63, 128), 126);
+        assert_eq!(rope_norm_to_neox_src_row(64, 128), 1);
+        assert_eq!(rope_norm_to_neox_src_row(65, 128), 3);
+        assert_eq!(rope_norm_to_neox_src_row(127, 128), 127);
+        assert_eq!(rope_norm_to_neox_src_row(128, 128), 128);
+        assert_eq!(rope_norm_to_neox_src_row(128 + 64, 128), 129);
     }
 }

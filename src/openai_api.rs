@@ -68,6 +68,8 @@ pub struct ApiServerConfig {
     pub queue_timeout_secs: u64,
     /// 1 リクエストの最大推論時間秒数（0 で無制限）
     pub request_timeout_secs: u64,
+    /// モデルライセンス要件に応じた帰属表示（例: Loyal Puli 1.5 の NAL 第 10 条クレジット）
+    pub model_attribution: Option<String>,
 }
 
 impl Default for ApiServerConfig {
@@ -86,6 +88,7 @@ impl Default for ApiServerConfig {
             max_queue: 8,
             queue_timeout_secs: 60,
             request_timeout_secs: 300,
+            model_attribution: None,
         }
     }
 }
@@ -1163,15 +1166,28 @@ fn write_cors_preflight(stream: &mut TcpStream) {
     let _ = stream.flush();
 }
 
-fn write_sse_headers(stream: &mut TcpStream) -> std::io::Result<()> {
-    let hdr = "HTTP/1.1 200 OK\r\n\
-               Content-Type: text/event-stream; charset=utf-8\r\n\
-               Cache-Control: no-cache\r\n\
-               Transfer-Encoding: chunked\r\n\
-               Access-Control-Allow-Origin: *\r\n\
-               Access-Control-Allow-Headers: *\r\n\
-               Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
-               Connection: close\r\n\r\n";
+fn attribution_header(cfg: &ApiServerConfig) -> String {
+    match &cfg.model_attribution {
+        Some(attr) if !attr.is_empty() => format!("X-Model-Attribution: {}\r\n", attr),
+        _ => String::new(),
+    }
+}
+
+fn write_sse_headers_with_extra(
+    stream: &mut TcpStream,
+    extra_headers: &str,
+) -> std::io::Result<()> {
+    let hdr = format!(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Type: text/event-stream; charset=utf-8\r\n\
+         Cache-Control: no-cache\r\n\
+         Transfer-Encoding: chunked\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         Access-Control-Allow-Headers: *\r\n\
+         Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n\
+         {}Connection: close\r\n\r\n",
+        extra_headers
+    );
     stream.write_all(hdr.as_bytes())?;
     stream.flush()
 }
@@ -1415,7 +1431,8 @@ fn handle_chat_completions<B: InferenceBackend>(
     let mut think_filter = ThinkStreamFilter::new_for_template(think_mode, app.cfg.chat_template);
 
     if is_stream {
-        if write_sse_headers(stream).is_err() {
+        let attr_hdr = attribution_header(&app.cfg);
+        if write_sse_headers_with_extra(stream, &attr_hdr).is_err() {
             return;
         }
         let first_chunk = json!({
@@ -1637,7 +1654,8 @@ fn handle_chat_completions<B: InferenceBackend>(
                         "predicted_per_second": dec_tps,
                     }
                 });
-                write_json_response(stream, "200 OK", &body);
+                let attr_hdr = attribution_header(&app.cfg);
+                write_json_response_with_headers(stream, "200 OK", &attr_hdr, &body);
                 eprintln!(
                     "[{}] JSON /v1/chat/completions | prompt={} (cache_hit={}) pf={:.1} tok/s | gen={} dec={:.2} tok/s ({:.2}s) temp={:.2} top_p={:.2} think={}{}",
                     req_id,
@@ -1788,7 +1806,8 @@ fn handle_completions<B: InferenceBackend>(
     let mut stop_filter = StopSequenceFilter::new(stop_strings);
 
     if is_stream {
-        if write_sse_headers(stream).is_err() {
+        let attr_hdr = attribution_header(&app.cfg);
+        if write_sse_headers_with_extra(stream, &attr_hdr).is_err() {
             return;
         }
         let mut disconnected = false;
@@ -1905,7 +1924,8 @@ fn handle_completions<B: InferenceBackend>(
                         total_tokens: g.prompt_tokens + g.completion_tokens,
                     }
                 });
-                write_json_response(stream, "200 OK", &body);
+                let attr_hdr = attribution_header(&app.cfg);
+                write_json_response_with_headers(stream, "200 OK", &attr_hdr, &body);
             }
             Err(e) => {
                 write_json_response(
@@ -1948,60 +1968,68 @@ pub fn handle_client<B: InferenceBackend>(app: Arc<SharedApiApp<B>>, mut stream:
                 .map(|g| g.cached_tokens_len())
                 .unwrap_or(0);
             let q = app.queue.snapshot();
-            write_json_response(
-                &mut stream,
-                "200 OK",
-                &json!({
-                    "status": "ok",
-                    "engine": "p100-ternary-swar",
-                    "model": app.cfg.model_name,
-                    "max_ctx": app.cfg.max_ctx,
-                    "planes": app.cfg.planes,
-                    "sparse_budget": app.cfg.sparse_budget,
-                    "speculative": app.cfg.speculative,
-                    "eagle": app.cfg.eagle_enabled,
-                    "eagle_thresh": app.cfg.eagle_thresh,
-                    "cached_tokens": cached,
-                    "default_thinking": app.cfg.default_enable_thinking,
-                    "think_mode": app.cfg.default_think_mode.as_str(),
-                    "queue_active": q.active,
-                    "queue_waiting": q.waiting,
-                    "max_queue": q.max_queue,
-                    "queue_timeout_secs": app.cfg.queue_timeout_secs,
-                    "request_timeout_secs": app.cfg.request_timeout_secs
-                }),
-            );
+            let mut body = json!({
+                "status": "ok",
+                "engine": "p100-ternary-swar",
+                "model": app.cfg.model_name,
+                "max_ctx": app.cfg.max_ctx,
+                "planes": app.cfg.planes,
+                "sparse_budget": app.cfg.sparse_budget,
+                "speculative": app.cfg.speculative,
+                "eagle": app.cfg.eagle_enabled,
+                "eagle_thresh": app.cfg.eagle_thresh,
+                "cached_tokens": cached,
+                "default_thinking": app.cfg.default_enable_thinking,
+                "think_mode": app.cfg.default_think_mode.as_str(),
+                "queue_active": q.active,
+                "queue_waiting": q.waiting,
+                "max_queue": q.max_queue,
+                "queue_timeout_secs": app.cfg.queue_timeout_secs,
+                "request_timeout_secs": app.cfg.request_timeout_secs
+            });
+            if let Some(ref attr) = app.cfg.model_attribution {
+                body["attribution"] = json!(attr);
+            }
+            let attr_hdr = attribution_header(&app.cfg);
+            write_json_response_with_headers(&mut stream, "200 OK", &attr_hdr, &body);
         }
         ("GET", "/v1/models") => {
-            write_json_response(
+            let mut item = json!({
+                "id": app.cfg.model_name,
+                "object": "model",
+                "created": unix_timestamp(),
+                "owned_by": "p100-ternary-swar",
+                "max_model_len": app.cfg.max_ctx
+            });
+            if let Some(ref attr) = app.cfg.model_attribution {
+                item["attribution"] = json!(attr);
+            }
+            let attr_hdr = attribution_header(&app.cfg);
+            write_json_response_with_headers(
                 &mut stream,
                 "200 OK",
+                &attr_hdr,
                 &json!({
                     "object": "list",
-                    "data": [{
-                        "id": app.cfg.model_name,
-                        "object": "model",
-                        "created": unix_timestamp(),
-                        "owned_by": "p100-ternary-swar",
-                        "max_model_len": app.cfg.max_ctx
-                    }]
+                    "data": [item]
                 }),
             );
         }
         ("GET", path) if path.starts_with("/v1/models/") => {
             let requested = &path["/v1/models/".len()..];
             if requested == app.cfg.model_name {
-                write_json_response(
-                    &mut stream,
-                    "200 OK",
-                    &json!({
-                        "id": app.cfg.model_name,
-                        "object": "model",
-                        "created": unix_timestamp(),
-                        "owned_by": "p100-ternary-swar",
-                        "max_model_len": app.cfg.max_ctx
-                    }),
-                );
+                let mut item = json!({
+                    "id": app.cfg.model_name,
+                    "object": "model",
+                    "created": unix_timestamp(),
+                    "owned_by": "p100-ternary-swar",
+                    "max_model_len": app.cfg.max_ctx
+                });
+                if let Some(ref attr) = app.cfg.model_attribution {
+                    item["attribution"] = json!(attr);
+                }
+                let attr_hdr = attribution_header(&app.cfg);
+                write_json_response_with_headers(&mut stream, "200 OK", &attr_hdr, &item);
             } else {
                 write_json_response(
                     &mut stream,
@@ -2592,5 +2620,41 @@ mod tests {
 
         let (code1, _, _) = h1.join().unwrap();
         assert_eq!(code1, 200);
+    }
+
+    #[test]
+    fn test_model_attribution_header_json_sse_and_models() {
+        let attr = "Powered by Loyal Puli 1.5 by Loyal (https://loyal.ai)";
+        let cfg = ApiServerConfig {
+            model_name: "loyal-puli-1.5-30b-ternary".to_string(),
+            chat_template: ChatTemplateKind::MuseGlimmer,
+            model_attribution: Some(attr.to_string()),
+            ..ApiServerConfig::default()
+        };
+        let backend = MockBackend::new(vec!["Paris", "."], 0);
+        let (addr, _) = spawn_mock_server(cfg, backend);
+
+        let (mc, mhead, mbody) =
+            http_raw(&addr, &format!("GET /v1/models HTTP/1.1\r\nHost: {}\r\n\r\n", addr));
+        assert_eq!(mc, 200);
+        assert!(mhead.contains(&format!("X-Model-Attribution: {}", attr)));
+        let mv: Value = serde_json::from_str(&mbody).unwrap();
+        assert_eq!(mv["data"][0]["attribution"], attr);
+
+        let (jc, jhead, _) = post_json(
+            &addr,
+            "/v1/chat/completions",
+            &json!({"messages": [{"role": "user", "content": "hi"}]}),
+        );
+        assert_eq!(jc, 200);
+        assert!(jhead.contains(&format!("X-Model-Attribution: {}", attr)));
+
+        let (sc, shead, _) = post_json(
+            &addr,
+            "/v1/chat/completions",
+            &json!({"messages": [{"role": "user", "content": "hi"}], "stream": true}),
+        );
+        assert_eq!(sc, 200);
+        assert!(shead.contains(&format!("X-Model-Attribution: {}", attr)));
     }
 }

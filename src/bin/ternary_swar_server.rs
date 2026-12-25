@@ -764,16 +764,24 @@ fn main() {
 
     let bind_addr = format!("{}:{}", opts.host, opts.port);
 
-    if arch == "muse_glimmer" {
+    if arch == "muse_glimmer" || arch == "muse-glimmer" {
         let mut api_cfg = opts.api_cfg;
         api_cfg.chat_template = ChatTemplateKind::MuseGlimmer;
-        if !opts.model_name_explicit {
-            api_cfg.model_name = "muse-glimmer-1.5-30b-ternary".to_string();
-        }
         api_cfg.speculative = false;
         api_cfg.eagle_enabled = false;
         let mut engine = MuseGlimmerEngine::load(gguf, api_cfg.max_ctx, opts.attn_q8)
             .expect("failed to load MuseGlimmerEngine");
+        if engine.is_puli {
+            api_cfg.model_attribution =
+                Some("Powered by Loyal Puli 1.5 by Loyal (https://loyal.ai)".to_string());
+        }
+        if !opts.model_name_explicit {
+            api_cfg.model_name = if engine.is_puli {
+                "loyal-puli-1.5-30b-ternary".to_string()
+            } else {
+                "muse-glimmer-1.5-30b-ternary".to_string()
+            };
+        }
         engine.set_use_graph(opts.use_graph);
         if let Some(ref df_path) = opts.dflash_draft {
             engine.load_dflash2(df_path).expect("failed to load DFlash-2 drafter");
@@ -783,11 +791,13 @@ fn main() {
         let listener = TcpListener::bind(&bind_addr)
             .unwrap_or_else(|e| panic!("failed to bind {}: {}", bind_addr, e));
         eprintln!(
-            "Listening on http://{} (arch=muse_glimmer, model={}, max_ctx={}, attn={}, dflash2={}, think_mode={}, max_queue={})",
+            "Listening on http://{} (arch={}, puli={}, model={}, max_ctx={}, attn={}, dflash2={}, think_mode={}, max_queue={})",
             bind_addr,
+            arch,
+            engine.is_puli,
             api_cfg.model_name,
             api_cfg.max_ctx,
-            if opts.attn_q8 { "Q8_0" } else { "Q4_0" },
+            if engine.is_puli { "TQ1_G+Q8" } else if opts.attn_q8 { "Q8_0" } else { "Q4_0" },
             engine.has_dflash2(),
             api_cfg.default_think_mode.as_str(),
             api_cfg.max_queue

@@ -154,7 +154,10 @@ fn main() {
         std::process::exit(1);
     });
     let tokenizer = BpeTokenizer::from_gguf(&gguf).expect("failed to load tokenizer");
-    if gguf.get_str("general.architecture") == Some("muse_glimmer") {
+    if matches!(
+        gguf.get_str("general.architecture"),
+        Some("muse_glimmer") | Some("muse-glimmer")
+    ) {
         let mut engine = MuseGlimmerEngine::load(gguf, max_ctx, attn_q8)
             .expect("failed to load MuseGlimmerEngine");
         engine.set_use_graph(use_graph);
@@ -175,9 +178,11 @@ fn main() {
         };
         let prompt_tokens = tokenizer.encode(&formatted);
         eprintln!(
-            "Prompt tokens: {} (arch=muse_glimmer, attn={}, max_ctx={}, dflash2={})",
+            "Prompt tokens: {} (arch={}, puli={}, attn={}, max_ctx={}, dflash2={})",
             prompt_tokens.len(),
-            if attn_q8 { "Q8_0" } else { "Q4_0" },
+            if engine.is_puli { "loyal_puli_1.5" } else { "muse_glimmer" },
+            engine.is_puli,
+            if engine.is_puli { "TQ1_G+Q8" } else if attn_q8 { "Q8_0" } else { "Q4_0" },
             max_ctx,
             engine.has_dflash2()
         );

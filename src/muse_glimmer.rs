@@ -1,7 +1,8 @@
 use crate::ffi::*;
 use crate::gguf::{
-    GgufFile, PackedQ4Group32Weight, PackedQ8Group32Weight, PackedTmacGroup128Weight,
-    GGML_TYPE_F16, GGML_TYPE_PQ2_0,
+    GgufFile, PackedQ41Group32Weight, PackedQ4Group32Weight, PackedQ8Group32Weight,
+    PackedTmacGroup128Weight, PackedTq1GWeight, GGML_TYPE_F16, GGML_TYPE_PQ2_0, GGML_TYPE_Q4_1,
+    GGML_TYPE_Q8_0, GGML_TYPE_TQ1_G,
 };
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
@@ -12,6 +13,7 @@ use std::ptr;
 use std::time::Instant;
 
 const MG_CACHE_MAGIC: &[u8; 8] = b"MGPK0001";
+const MG_PULI_CACHE_MAGIC: &[u8; 8] = b"MGPL0004";
 
 fn write_u64_le<W: Write>(w: &mut W, v: u64) -> Result<(), String> {
     w.write_all(&v.to_le_bytes()).map_err(|e| format!("cache write: {}", e))
@@ -72,6 +74,15 @@ enum MgWeightKind {
         q_data: DeviceBuffer<u32>,
         scales: DeviceBuffer<u16>,
     },
+    Tq1G {
+        w_lo: DeviceBuffer<u32>,
+        w_hi: DeviceBuffer<u32>,
+        meta: DeviceBuffer<u32>,
+    },
+    Q41 {
+        q_data: DeviceBuffer<u32>,
+        dm: DeviceBuffer<u32>,
+    },
 }
 
 struct MgLinear {
@@ -79,6 +90,142 @@ struct MgLinear {
     k: usize,
     kind: MgWeightKind,
     hadamard: bool,
+    in_scale: Option<DeviceBuffer<f32>>,
+}
+
+enum MgEmbedding {
+    Q40 {
+        q: DeviceBuffer<u32>,
+        s: DeviceBuffer<u16>,
+    },
+    PuliQ41 {
+        q: DeviceBuffer<u32>,
+        dm: DeviceBuffer<u32>,
+        in_scale: DeviceBuffer<f32>,
+    },
+}
+
+impl MgEmbedding {
+    fn lookup_one(
+        &self,
+        d_token_id: *const i32,
+        out: *mut f32,
+        n_embd: usize,
+        rms_eps: f32,
+    ) -> Result<(), String> {
+        match self {
+            MgEmbedding::Q40 { q, s } => check_cuda(
+                unsafe {
+                    mg_q4_0_embd_norm_lookup(
+                        q.as_ptr(),
+                        s.as_ptr(),
+                        d_token_id,
+                        out,
+                        n_embd as i32,
+                        rms_eps,
+                    )
+                },
+                "mg_embd_norm",
+            ),
+            MgEmbedding::PuliQ41 { q, dm, in_scale } => check_cuda(
+                unsafe {
+                    puli_q4_1_embd_rot_norm_batch(
+                        q.as_ptr(),
+                        dm.as_ptr(),
+                        in_scale.as_ptr(),
+                        d_token_id,
+                        out,
+                        1,
+                        n_embd as i32,
+                        rms_eps,
+                    )
+                },
+                "puli_embd_norm_1",
+            ),
+        }
+    }
+
+    fn lookup_batch(
+        &self,
+        d_tokens: *const i32,
+        out: *mut f32,
+        b: usize,
+        n_embd: usize,
+        rms_eps: f32,
+    ) -> Result<(), String> {
+        match self {
+            MgEmbedding::Q40 { q, s } => check_cuda(
+                unsafe {
+                    mg_q4_0_embd_norm_batch(
+                        q.as_ptr(),
+                        s.as_ptr(),
+                        d_tokens,
+                        out,
+                        b as i32,
+                        n_embd as i32,
+                        rms_eps,
+                    )
+                },
+                "mg_embd_norm_batch",
+            ),
+            MgEmbedding::PuliQ41 { q, dm, in_scale } => check_cuda(
+                unsafe {
+                    puli_q4_1_embd_rot_norm_batch(
+                        q.as_ptr(),
+                        dm.as_ptr(),
+                        in_scale.as_ptr(),
+                        d_tokens,
+                        out,
+                        b as i32,
+                        n_embd as i32,
+                        rms_eps,
+                    )
+                },
+                "puli_embd_norm_batch",
+            ),
+        }
+    }
+
+    fn save_to_cache<W: Write>(&self, w: &mut W) -> Result<(), String> {
+        match self {
+            MgEmbedding::Q40 { q, s } => {
+                write_u64_le(w, 0)?;
+                write_dev_buf(w, q)?;
+                write_dev_buf(w, s)?;
+            }
+            MgEmbedding::PuliQ41 { q, dm, in_scale } => {
+                write_u64_le(w, 1)?;
+                write_dev_buf(w, q)?;
+                write_dev_buf(w, dm)?;
+                write_dev_buf(w, in_scale)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn load_from_cache<R: Read>(r: &mut R) -> Result<Self, String> {
+        match read_u64_le(r)? {
+            0 => Ok(MgEmbedding::Q40 {
+                q: read_dev_buf(r)?,
+                s: read_dev_buf(r)?,
+            }),
+            1 => Ok(MgEmbedding::PuliQ41 {
+                q: read_dev_buf(r)?,
+                dm: read_dev_buf(r)?,
+                in_scale: read_dev_buf(r)?,
+            }),
+            other => Err(format!("invalid embd cache tag: {}", other)),
+        }
+    }
+}
+
+struct PuliLayerProjs {
+    wq: MgLinear,
+    wk: MgLinear,
+    wv: MgLinear,
+    wgate: MgLinear,
+    ffn_gate: MgLinear,
+    ffn_up: MgLinear,
 }
 
 impl MgLinear {
@@ -113,6 +260,7 @@ impl MgLinear {
                         b24_25_sc,
                     },
                     hadamard: hadamard_set.contains(names[0]),
+                    in_scale: None,
                 })
             }
             GGML_TYPE_F16 => {
@@ -125,6 +273,7 @@ impl MgLinear {
                         k: packed.k,
                         kind: MgWeightKind::Q8 { q_data, scales },
                         hadamard: false,
+                        in_scale: None,
                     })
                 } else {
                     let packed = PackedQ4Group32Weight::from_gguf_f16_concat(gguf, names)?;
@@ -135,6 +284,7 @@ impl MgLinear {
                         k: packed.k,
                         kind: MgWeightKind::Q4 { q_data, scales },
                         hadamard: false,
+                        in_scale: None,
                     })
                 }
             }
@@ -145,10 +295,83 @@ impl MgLinear {
         }
     }
 
+    fn load_puli(
+        gguf: &GgufFile,
+        weight_name: &str,
+        in_scale_name: Option<&str>,
+        out_scale_name: Option<&str>,
+        unpermute_rope_head_dim: Option<usize>,
+    ) -> Result<Self, String> {
+        let info = gguf
+            .tensors
+            .get(weight_name)
+            .ok_or_else(|| format!("tensor not found: {}", weight_name))?;
+        let in_scale = match in_scale_name {
+            Some(sn) if gguf.tensors.contains_key(sn) => {
+                Some(DeviceBuffer::from_slice(&gguf.read_f32_tensor(sn)?)?)
+            }
+            _ => None,
+        };
+        let hadamard = in_scale.is_some();
+        match info.ttype {
+            GGML_TYPE_TQ1_G => {
+                let packed = PackedTq1GWeight::from_gguf_tq1_g_opt(
+                    gguf,
+                    weight_name,
+                    out_scale_name,
+                    unpermute_rope_head_dim,
+                )?;
+                let w_lo = DeviceBuffer::from_slice(&packed.w_lo)?;
+                let w_hi = DeviceBuffer::from_slice(&packed.w_hi)?;
+                let meta = DeviceBuffer::from_slice(&packed.meta)?;
+                Ok(Self {
+                    m: packed.m,
+                    k: packed.k,
+                    kind: MgWeightKind::Tq1G { w_lo, w_hi, meta },
+                    hadamard,
+                    in_scale,
+                })
+            }
+            GGML_TYPE_Q4_1 => {
+                let packed = PackedQ41Group32Weight::from_gguf_q4_1(gguf, weight_name)?;
+                let q_data = DeviceBuffer::from_slice(&packed.q_data)?;
+                let dm = DeviceBuffer::from_slice(&packed.dm)?;
+                Ok(Self {
+                    m: packed.m,
+                    k: packed.k,
+                    kind: MgWeightKind::Q41 { q_data, dm },
+                    hadamard,
+                    in_scale,
+                })
+            }
+            GGML_TYPE_Q8_0 => {
+                let packed = PackedQ8Group32Weight::from_gguf_q8_0_opt(
+                    gguf,
+                    weight_name,
+                    unpermute_rope_head_dim,
+                )?;
+                let q_data = DeviceBuffer::from_slice(&packed.q_data)?;
+                let scales = DeviceBuffer::from_slice(&packed.scales)?;
+                Ok(Self {
+                    m: packed.m,
+                    k: packed.k,
+                    kind: MgWeightKind::Q8 { q_data, scales },
+                    hadamard,
+                    in_scale,
+                })
+            }
+            other => Err(format!(
+                "unsupported Puli tensor type {} for {}",
+                other, weight_name
+            )),
+        }
+    }
+
     fn save_to_cache<W: Write>(&self, w: &mut W) -> Result<(), String> {
         write_u64_le(w, self.m as u64)?;
         write_u64_le(w, self.k as u64)?;
-        let flags: u64 = if self.hadamard { 1 } else { 0 };
+        let flags: u64 = (if self.hadamard { 1 } else { 0 })
+            | (if self.in_scale.is_some() { 2 } else { 0 });
         match &self.kind {
             MgWeightKind::Tmac { b0_15, b16_23, b24_25_sc } => {
                 write_u64_le(w, 0 | (flags << 8))?;
@@ -166,6 +389,20 @@ impl MgLinear {
                 write_dev_buf(w, q_data)?;
                 write_dev_buf(w, scales)?;
             }
+            MgWeightKind::Tq1G { w_lo, w_hi, meta } => {
+                write_u64_le(w, 3 | (flags << 8))?;
+                write_dev_buf(w, w_lo)?;
+                write_dev_buf(w, w_hi)?;
+                write_dev_buf(w, meta)?;
+            }
+            MgWeightKind::Q41 { q_data, dm } => {
+                write_u64_le(w, 4 | (flags << 8))?;
+                write_dev_buf(w, q_data)?;
+                write_dev_buf(w, dm)?;
+            }
+        }
+        if let Some(ref sc) = self.in_scale {
+            write_dev_buf(w, sc)?;
         }
         Ok(())
     }
@@ -176,6 +413,7 @@ impl MgLinear {
         let tag_flags = read_u64_le(r)?;
         let tag = tag_flags & 0xFF;
         let hadamard = ((tag_flags >> 8) & 1) != 0;
+        let has_in_scale = ((tag_flags >> 8) & 2) != 0;
         let kind = match tag {
             0 => MgWeightKind::Tmac {
                 b0_15: read_dev_buf(r)?,
@@ -190,9 +428,23 @@ impl MgLinear {
                 q_data: read_dev_buf(r)?,
                 scales: read_dev_buf(r)?,
             },
+            3 => MgWeightKind::Tq1G {
+                w_lo: read_dev_buf(r)?,
+                w_hi: read_dev_buf(r)?,
+                meta: read_dev_buf(r)?,
+            },
+            4 => MgWeightKind::Q41 {
+                q_data: read_dev_buf(r)?,
+                dm: read_dev_buf(r)?,
+            },
             other => return Err(format!("invalid cache weight tag: {}", other)),
         };
-        Ok(Self { m, k, kind, hadamard })
+        let in_scale = if has_in_scale {
+            Some(read_dev_buf(r)?)
+        } else {
+            None
+        };
+        Ok(Self { m, k, kind, hadamard, in_scale })
     }
 
     fn run(
@@ -247,6 +499,33 @@ impl MgLinear {
                     )
                 },
                 "mg_q8_gemv",
+            ),
+            MgWeightKind::Tq1G { w_lo, w_hi, meta } => check_cuda(
+                unsafe {
+                    puli_tq1g_gemv_f32(
+                        w_lo.as_ptr(),
+                        w_hi.as_ptr(),
+                        meta.as_ptr(),
+                        x_ptr,
+                        y_ptr,
+                        self.m as i32,
+                        self.k as i32,
+                    )
+                },
+                "puli_tq1g_gemv",
+            ),
+            MgWeightKind::Q41 { q_data, dm } => check_cuda(
+                unsafe {
+                    puli_q4_1_gemv_f32(
+                        q_data.as_ptr(),
+                        dm.as_ptr(),
+                        x_ptr,
+                        y_ptr,
+                        self.m as i32,
+                        self.k as i32,
+                    )
+                },
+                "puli_q4_1_gemv",
             ),
         }
     }
@@ -319,6 +598,43 @@ impl MgLinear {
                     )
                 },
                 "mg_pf_q8_gemm",
+            ),
+            MgWeightKind::Tq1G { w_lo, w_hi, meta } => check_cuda(
+                unsafe {
+                    puli_tq1g_gemm_f32(
+                        w_lo.as_ptr(),
+                        w_hi.as_ptr(),
+                        meta.as_ptr(),
+                        x_f16_ptr,
+                        w_f16_tmp,
+                        y_f16_tmp,
+                        y_f32_ptr,
+                        b as i32,
+                        self.m as i32,
+                        self.k as i32,
+                        max_tile_m as i32,
+                        if use_fp32_accum { 1 } else { 0 },
+                    )
+                },
+                "puli_pf_tq1g_gemm",
+            ),
+            MgWeightKind::Q41 { q_data, dm } => check_cuda(
+                unsafe {
+                    puli_q4_1_gemm_f32(
+                        q_data.as_ptr(),
+                        dm.as_ptr(),
+                        x_f16_ptr,
+                        w_f16_tmp,
+                        y_f16_tmp,
+                        y_f32_ptr,
+                        b as i32,
+                        self.m as i32,
+                        self.k as i32,
+                        max_tile_m as i32,
+                        if use_fp32_accum { 1 } else { 0 },
+                    )
+                },
+                "puli_pf_q4_1_gemm",
             ),
         }
     }
@@ -411,7 +727,110 @@ impl MgLinear {
                     "mg_v_q8_outer",
                 )
             }
+            MgWeightKind::Tq1G { w_lo, w_hi, meta } => check_cuda(
+                unsafe {
+                    puli_tq1g_batch_gemv_f32(
+                        w_lo.as_ptr(),
+                        w_hi.as_ptr(),
+                        meta.as_ptr(),
+                        x_f32_ptr,
+                        y_f32_ptr,
+                        b as i32,
+                        self.m as i32,
+                        self.k as i32,
+                    )
+                },
+                "puli_v_tq1g",
+            ),
+            MgWeightKind::Q41 { q_data, dm } => check_cuda(
+                unsafe {
+                    puli_q4_1_batch_gemv_f32(
+                        q_data.as_ptr(),
+                        dm.as_ptr(),
+                        x_f32_ptr,
+                        y_f32_ptr,
+                        b as i32,
+                        self.m as i32,
+                        self.k as i32,
+                    )
+                },
+                "puli_v_q4_1",
+            ),
         }
+    }
+
+    fn run_puli_1(&self, x_ptr: *const f32, x_rot: *mut f32, y_ptr: *mut f32) -> Result<(), String> {
+        let inp = if let Some(ref sc) = self.in_scale {
+            check_cuda(
+                unsafe { puli_scale_fwht512_batch_f32(x_ptr, sc.as_ptr(), x_rot, 1, self.k as i32) },
+                "puli_scale_fwht_1",
+            )?;
+            x_rot as *const f32
+        } else {
+            x_ptr
+        };
+        self.run(inp, y_ptr, false)
+    }
+
+    fn run_puli_verify(
+        &self,
+        x_ptr: *const f32,
+        x_rot: *mut f32,
+        x_f16_tmp: *mut u16,
+        y_ptr: *mut f32,
+        b: usize,
+    ) -> Result<(), String> {
+        let inp = if let Some(ref sc) = self.in_scale {
+            check_cuda(
+                unsafe { puli_scale_fwht512_batch_f32(x_ptr, sc.as_ptr(), x_rot, b as i32, self.k as i32) },
+                "puli_scale_fwht_v",
+            )?;
+            x_rot as *const f32
+        } else {
+            x_ptr
+        };
+        self.run_verify_batch(inp, x_f16_tmp, y_ptr, b)
+    }
+
+    fn run_puli_prefill(
+        &self,
+        x_ptr: *const f32,
+        x_f16_tmp: *mut u16,
+        w_f16_tmp: *mut u16,
+        y_f16_tmp: *mut u16,
+        y_f32_ptr: *mut f32,
+        b: usize,
+        max_tile_m: usize,
+        use_fp32_accum: bool,
+    ) -> Result<(), String> {
+        if let Some(ref sc) = self.in_scale {
+            check_cuda(
+                unsafe {
+                    puli_scale_fwht512_to_f16_batch(
+                        x_ptr,
+                        sc.as_ptr(),
+                        x_f16_tmp,
+                        b as i32,
+                        self.k as i32,
+                    )
+                },
+                "puli_scale_fwht_pf",
+            )?;
+        } else {
+            check_cuda(
+                unsafe { prefill_f32_to_f16_batch(x_ptr, x_f16_tmp, b as i32, self.k as i32) },
+                "puli_f16_pf",
+            )?;
+        }
+        self.run_batch_gemm(
+            x_f16_tmp,
+            y_f32_ptr,
+            w_f16_tmp,
+            y_f16_tmp,
+            b,
+            max_tile_m,
+            use_fp32_accum,
+        )
     }
 
     fn run_q4_pre_scaled(
@@ -1012,8 +1431,7 @@ impl DFlash2Drafter {
         &mut self,
         b: usize,
         k_slots: usize,
-        embd_q: *const u32,
-        embd_s: *const u16,
+        embd: &MgEmbedding,
         target_rms_eps: f32,
         target_lm_head: &MgLinear,
     ) -> Result<(), String> {
@@ -1022,20 +1440,13 @@ impl DFlash2Drafter {
             .get(&512)
             .map_or(ptr::null(), |buf| buf.as_ptr());
 
-        // 親モデルの MuseGlimmerTextNormedEmbedding を共有!
-        check_cuda(
-            unsafe {
-                mg_q4_0_embd_norm_batch(
-                    embd_q,
-                    embd_s,
-                    self.d_tokens.as_ptr(),
-                    self.h.as_mut_ptr(),
-                    b as i32,
-                    self.n_embd as i32,
-                    target_rms_eps,
-                )
-            },
-            "df2_embd",
+        // 親モデルの MuseGlimmerTextNormedEmbedding (Q4_0 or Puli Q4_1+FWHT+in_scale) を共有!
+        embd.lookup_batch(
+            self.d_tokens.as_ptr(),
+            self.h.as_mut_ptr(),
+            b,
+            self.n_embd,
+            target_rms_eps,
         )?;
 
         // Layer 0 input_layernorm
@@ -1314,10 +1725,11 @@ impl DFlash2Drafter {
             )?;
         }
 
-        // 3. Slots [1..1+k_slots] のみ親 lm_head (Outer-Product H2) + Top-16 + CandidateSelector Walk!
+        // 3. Slots [1..1+k_slots] のみ親 lm_head (Outer-Product H2 or Puli Q4_1) + Top-16 + CandidateSelector Walk!
         let slots_ptr = unsafe { self.h_norm.as_ptr().add(self.n_embd) };
-        target_lm_head.run_verify_batch(
+        target_lm_head.run_puli_verify(
             slots_ptr,
+            self.x_rot.as_mut_ptr(),
             self.x_f16.as_mut_ptr(),
             self.logits.as_mut_ptr(),
             k_slots,
@@ -1372,8 +1784,7 @@ impl DFlash2Drafter {
         ctx_len: usize,
         draft_block_size: usize,
         num_draft: usize,
-        embd_q: *const u32,
-        embd_s: *const u16,
+        embd: &MgEmbedding,
         target_rms_eps: f32,
         target_lm_head: &MgLinear,
         use_graph: bool,
@@ -1404,7 +1815,7 @@ impl DFlash2Drafter {
             } else {
                 cuda_sync()?;
                 check_cuda(unsafe { swar_graph_begin_capture() }, "df2_draft_graph_begin")?;
-                self.enqueue_draft_body(b, k_slots, embd_q, embd_s, target_rms_eps, target_lm_head)?;
+                self.enqueue_draft_body(b, k_slots, embd, target_rms_eps, target_lm_head)?;
                 let mut g: *mut c_void = ptr::null_mut();
                 check_cuda(unsafe { swar_graph_end_capture(&mut g) }, "df2_draft_graph_end")?;
                 self.draft_graphs.insert(key, g);
@@ -1412,7 +1823,7 @@ impl DFlash2Drafter {
             };
             check_cuda(unsafe { swar_graph_launch(exec) }, "df2_draft_graph_launch")?;
         } else {
-            self.enqueue_draft_body(b, k_slots, embd_q, embd_s, target_rms_eps, target_lm_head)?;
+            self.enqueue_draft_body(b, k_slots, embd, target_rms_eps, target_lm_head)?;
         }
 
         let mut host_out = [0i32; DF2_B_MAX];
@@ -1429,12 +1840,14 @@ struct MgLayer {
     post_attn_norm: DeviceBuffer<f32>,
     pre_ff_norm: DeviceBuffer<f32>,
     post_ff_norm: DeviceBuffer<f32>,
-    // 水平融合: q (4096) + k (256) + v (256) + gate (4096) = 8704
-    wqkv_gate: MgLinear,
+    // 水平融合 (標準 Muse Glimmer): q (4096) + k (256) + v (256) + gate (4096) = 8704
+    wqkv_gate: Option<MgLinear>,
     wo: MgLinear,
-    // 水平融合: mlp.gate (19968) + mlp.up (19968) = 39936
-    ffn_gate_up: MgLinear,
+    // 水平融合 (標準 Muse Glimmer): mlp.gate (19968) + mlp.up (19968) = 39936
+    ffn_gate_up: Option<MgLinear>,
     ffn_down: MgLinear,
+    // Loyal Puli 1.5 分離射影 (各射影ごとに in_scale + FWHT-512)
+    puli: Option<PuliLayerProjs>,
     // FP16 KV キャッシュ [n_head_kv, kv_cap, head_dim]
     k_cache: DeviceBuffer<u16>,
     v_cache: DeviceBuffer<u16>,
@@ -1475,10 +1888,10 @@ pub struct MuseGlimmerEngine {
     pub output_multiplier: f32,
     pub final_logit_softcapping: f32,
     pub max_ctx: usize,
+    pub is_puli: bool,
 
     // 全重み VRAM 常駐 (RAM 退避ゼロ)
-    embd_q: DeviceBuffer<u32>,
-    embd_s: DeviceBuffer<u16>,
+    embd: MgEmbedding,
     hadamard_signs: HashMap<usize, DeviceBuffer<f32>>,
     layers: Vec<MgLayer>,
     final_norm: DeviceBuffer<f32>,
@@ -1517,27 +1930,76 @@ impl MuseGlimmerEngine {
         let t0 = Instant::now();
         check_cuda(unsafe { swar_stream_init() }, "swar_stream_init")?;
 
-        let n_layer = gguf.get_u32("muse_glimmer.block_count").unwrap_or(52) as usize;
-        let n_embd = gguf.get_u32("muse_glimmer.embedding_length").unwrap_or(6656) as usize;
-        let n_ff = gguf.get_u32("muse_glimmer.feed_forward_length").unwrap_or(19968) as usize;
-        let n_head = gguf.get_u32("muse_glimmer.attention.head_count").unwrap_or(32) as usize;
-        let n_head_kv = gguf.get_u32("muse_glimmer.attention.head_count_kv").unwrap_or(2) as usize;
-        let head_dim = gguf.get_u32("muse_glimmer.attention.key_length").unwrap_or(128) as usize;
-        let sliding_window = gguf.get_u32("muse_glimmer.attention.sliding_window").unwrap_or(2048) as usize;
-        let rope_theta = gguf.get_f32("muse_glimmer.rope.freq_base").unwrap_or(500_000.0);
-        let rms_eps = gguf.get_f32("muse_glimmer.attention.layer_norm_rms_epsilon").unwrap_or(1e-5);
-        let post_norm_eps = gguf.get_f32("muse_glimmer.attention.post_norm_rms_epsilon").unwrap_or(1e-8);
-        let qk_scale_factor = gguf.get_f32("muse_glimmer.attention.qk_scale_factor").unwrap_or(3.87);
-        let output_multiplier = gguf.get_f32("muse_glimmer.output_multiplier").unwrap_or(0.19611613513818404);
-        let final_logit_softcapping = gguf.get_f32("muse_glimmer.final_logit_softcapping").unwrap_or(20.0);
-        let n_vocab = gguf.get_u32("muse_glimmer.vocab_size").unwrap_or(202048) as usize;
+        let get_u32_either = |k1: &str, k2: &str| gguf.get_u32(k1).or_else(|| gguf.get_u32(k2));
+        let get_f32_either = |k1: &str, k2: &str| gguf.get_f32(k1).or_else(|| gguf.get_f32(k2));
 
-        let layer_is_full: Vec<bool> = match gguf.get_i32_array("muse_glimmer.layer_is_full") {
-            Some(arr) if arr.len() >= n_layer => arr[..n_layer].iter().map(|&v| v != 0).collect(),
-            _ => (0..n_layer)
-                .map(|i| (n_layer - 1 - i) % 4 == 0)
-                .collect(),
+        let is_puli = gguf.tensors.contains_key("blk.0.attn_q.in_scale")
+            || gguf.tensors.contains_key("token_embd.in_scale");
+
+        let n_layer = get_u32_either("muse-glimmer.block_count", "muse_glimmer.block_count").unwrap_or(52) as usize;
+        let n_embd = get_u32_either("muse-glimmer.embedding_length", "muse_glimmer.embedding_length").unwrap_or(6656) as usize;
+        let n_ff = get_u32_either("muse-glimmer.feed_forward_length", "muse_glimmer.feed_forward_length").unwrap_or(19968) as usize;
+        let n_head = get_u32_either("muse-glimmer.attention.head_count", "muse_glimmer.attention.head_count").unwrap_or(32) as usize;
+        let n_head_kv = get_u32_either("muse-glimmer.attention.head_count_kv", "muse_glimmer.attention.head_count_kv").unwrap_or(2) as usize;
+        let head_dim = get_u32_either("muse-glimmer.attention.key_length", "muse_glimmer.attention.key_length").unwrap_or(128) as usize;
+        let sliding_window = get_u32_either("muse-glimmer.attention.sliding_window", "muse_glimmer.attention.sliding_window").unwrap_or(2048) as usize;
+        let rope_theta = get_f32_either("muse-glimmer.rope.freq_base", "muse_glimmer.rope.freq_base").unwrap_or(500_000.0);
+        let rms_eps = get_f32_either(
+            "muse-glimmer.attention.layer_norm_rms_epsilon",
+            "muse_glimmer.attention.layer_norm_rms_epsilon",
+        )
+        .unwrap_or(1e-5);
+        let post_norm_eps = get_f32_either(
+            "muse-glimmer.attention.post_norm_rms_epsilon",
+            "muse_glimmer.attention.post_norm_rms_epsilon",
+        )
+        .unwrap_or(1e-8);
+        let qk_scale_factor = if is_puli && gguf.tensors.contains_key("blk.0.attn_q_norm.weight") {
+            gguf.read_f32_tensor("blk.0.attn_q_norm.weight")
+                .ok()
+                .and_then(|v| v.first().copied())
+                .unwrap_or(3.87)
+        } else {
+            get_f32_either("muse-glimmer.attention.qk_scale_factor", "muse_glimmer.attention.qk_scale_factor")
+                .unwrap_or(3.87)
         };
+        let output_multiplier = get_f32_either("muse-glimmer.logit_scale", "muse_glimmer.output_multiplier")
+            .unwrap_or(0.19611613513818404);
+        let final_logit_softcapping = get_f32_either(
+            "muse-glimmer.final_logit_softcapping",
+            "muse_glimmer.final_logit_softcapping",
+        )
+        .unwrap_or(20.0);
+        let n_vocab = get_u32_either("muse-glimmer.vocab_size", "muse_glimmer.vocab_size")
+            .map(|v| v as usize)
+            .or_else(|| {
+                gguf.tensors
+                    .get("token_embd.weight")
+                    .or_else(|| gguf.tensors.get("model.language_model.embed_tokens.weight"))
+                    .and_then(|t| t.dims.get(1).copied())
+                    .map(|v| v as usize)
+            })
+            .unwrap_or(202048);
+
+        let layer_is_full: Vec<bool> =
+            if let Some(pat) = gguf
+                .get_bool_array("muse-glimmer.attention.sliding_window_pattern")
+                .or_else(|| gguf.get_bool_array("muse_glimmer.attention.sliding_window_pattern"))
+            {
+                if pat.len() >= n_layer {
+                    pat[..n_layer].iter().map(|&is_sliding| !is_sliding).collect()
+                } else {
+                    (0..n_layer).map(|i| (n_layer - 1 - i) % 4 == 0).collect()
+                }
+            } else if let Some(arr) = gguf.get_i32_array("muse_glimmer.layer_is_full") {
+                if arr.len() >= n_layer {
+                    arr[..n_layer].iter().map(|&v| v != 0).collect()
+                } else {
+                    (0..n_layer).map(|i| (n_layer - 1 - i) % 4 == 0).collect()
+                }
+            } else {
+                (0..n_layer).map(|i| (n_layer - 1 - i) % 4 == 0).collect()
+            };
 
         // Hadamard 符号テーブル
         let mut hadamard_set = HashSet::new();
@@ -1563,21 +2025,28 @@ impl MuseGlimmerEngine {
             }
         }
 
-        eprintln!(
-            "Loading Muse-Glimmer-1.5-30B ({} layers, n_embd={}, n_ff={}, {}Q/{}KV, max_ctx={}, attn={}) to P100 VRAM (0 RAM offload)...",
-            n_layer,
-            n_embd,
-            n_ff,
-            n_head,
-            n_head_kv,
-            max_ctx,
-            if attn_q8 { "Q8_0" } else { "Q4_0" }
-        );
+        if is_puli {
+            eprintln!(
+                "Powered by Loyal Puli 1.5 by Loyal (https://loyal.ai)\n\
+                 Loading Loyal-Puli-1.5-30B TQ1_G ({} layers, n_embd={}, n_ff={}, {}Q/{}KV, max_ctx={}) to P100 VRAM (0 RAM offload)...",
+                n_layer, n_embd, n_ff, n_head, n_head_kv, max_ctx
+            );
+        } else {
+            eprintln!(
+                "Loading Muse-Glimmer-1.5-30B ({} layers, n_embd={}, n_ff={}, {}Q/{}KV, max_ctx={}, attn={}) to P100 VRAM (0 RAM offload)...",
+                n_layer,
+                n_embd,
+                n_ff,
+                n_head,
+                n_head_kv,
+                max_ctx,
+                if attn_q8 { "Q8_0" } else { "Q4_0" }
+            );
+        }
 
         let cache_env = std::env::var("MG_PACK_CACHE").ok().filter(|s| !s.trim().is_empty());
         let mut loaded_from_cache = false;
-        let mut embd_q_opt: Option<DeviceBuffer<u32>> = None;
-        let mut embd_s_opt: Option<DeviceBuffer<u16>> = None;
+        let mut embd_opt: Option<MgEmbedding> = None;
         let mut layers: Vec<MgLayer> = Vec::with_capacity(n_layer);
         let mut final_norm_opt: Option<DeviceBuffer<f32>> = None;
         let mut lm_head_opt: Option<MgLinear> = None;
@@ -1587,49 +2056,244 @@ impl MuseGlimmerEngine {
                 if let Ok(file) = File::open(cpath) {
                     let mut br = BufReader::with_capacity(8 * 1024 * 1024, file);
                     let mut magic = [0u8; 8];
-                    if br.read_exact(&mut magic).is_ok() && &magic == MG_CACHE_MAGIC {
-                        let cn = read_u64_le(&mut br).unwrap_or(0) as usize;
-                        let ce = read_u64_le(&mut br).unwrap_or(0) as usize;
-                        let cf = read_u64_le(&mut br).unwrap_or(0) as usize;
-                        let cv = read_u64_le(&mut br).unwrap_or(0) as usize;
-                        let ca = read_u64_le(&mut br).unwrap_or(99);
-                        if cn == n_layer && ce == n_embd && cf == n_ff && cv == n_vocab && ca == (if attn_q8 { 1 } else { 0 }) {
-                            eprintln!("Fast-loading pre-packed Muse-Glimmer weights from cache {}...", cpath);
-                            embd_q_opt = Some(read_dev_buf(&mut br)?);
-                            embd_s_opt = Some(read_dev_buf(&mut br)?);
-                            for il in 0..n_layer {
-                                let is_full = layer_is_full[il];
-                                let kv_cap = if is_full { max_ctx } else { sliding_window };
-                                let input_norm = read_dev_buf(&mut br)?;
-                                let post_attn_norm = read_dev_buf(&mut br)?;
-                                let pre_ff_norm = read_dev_buf(&mut br)?;
-                                let post_ff_norm = read_dev_buf(&mut br)?;
-                                let wqkv_gate = MgLinear::load_from_cache(&mut br)?;
-                                let wo = MgLinear::load_from_cache(&mut br)?;
-                                let ffn_gate_up = MgLinear::load_from_cache(&mut br)?;
-                                let ffn_down = MgLinear::load_from_cache(&mut br)?;
-                                let kv_elems = n_head_kv * kv_cap * head_dim;
-                                let k_cache = DeviceBuffer::<u16>::alloc_zeroed(kv_elems)?;
-                                let v_cache = DeviceBuffer::<u16>::alloc_zeroed(kv_elems)?;
-                                layers.push(MgLayer {
-                                    is_full, kv_cap, input_norm, post_attn_norm, pre_ff_norm, post_ff_norm,
-                                    wqkv_gate, wo, ffn_gate_up, ffn_down, k_cache, v_cache,
+                    if br.read_exact(&mut magic).is_ok() {
+                        let expect_magic = if is_puli { MG_PULI_CACHE_MAGIC } else { MG_CACHE_MAGIC };
+                        if &magic == expect_magic {
+                            let cn = read_u64_le(&mut br).unwrap_or(0) as usize;
+                            let ce = read_u64_le(&mut br).unwrap_or(0) as usize;
+                            let cf = read_u64_le(&mut br).unwrap_or(0) as usize;
+                            let cv = read_u64_le(&mut br).unwrap_or(0) as usize;
+                            let ca = read_u64_le(&mut br).unwrap_or(99);
+                            let expect_ca = if is_puli { 2 } else if attn_q8 { 1 } else { 0 };
+                            if cn == n_layer && ce == n_embd && cf == n_ff && cv == n_vocab && ca == expect_ca {
+                                eprintln!("Fast-loading pre-packed weights from cache {}...", cpath);
+                                embd_opt = Some(if is_puli {
+                                    MgEmbedding::load_from_cache(&mut br)?
+                                } else {
+                                    MgEmbedding::Q40 {
+                                        q: read_dev_buf(&mut br)?,
+                                        s: read_dev_buf(&mut br)?,
+                                    }
                                 });
-                                if (il + 1) % 13 == 0 {
-                                    eprintln!("  fast-loaded {}/{} layers ({:.1}s)...", il + 1, n_layer, t0.elapsed().as_secs_f64());
+                                for il in 0..n_layer {
+                                    let is_full = layer_is_full[il];
+                                    let kv_cap = if is_full { max_ctx } else { sliding_window };
+                                    let input_norm = read_dev_buf(&mut br)?;
+                                    let post_attn_norm = read_dev_buf(&mut br)?;
+                                    let pre_ff_norm = read_dev_buf(&mut br)?;
+                                    let post_ff_norm = read_dev_buf(&mut br)?;
+                                    let (wqkv_gate, wo, ffn_gate_up, ffn_down, puli) = if is_puli {
+                                        let wq = MgLinear::load_from_cache(&mut br)?;
+                                        let wk = MgLinear::load_from_cache(&mut br)?;
+                                        let wv = MgLinear::load_from_cache(&mut br)?;
+                                        let wgate = MgLinear::load_from_cache(&mut br)?;
+                                        let wo = MgLinear::load_from_cache(&mut br)?;
+                                        let ffn_gate = MgLinear::load_from_cache(&mut br)?;
+                                        let ffn_up = MgLinear::load_from_cache(&mut br)?;
+                                        let ffn_down = MgLinear::load_from_cache(&mut br)?;
+                                        (
+                                            None,
+                                            wo,
+                                            None,
+                                            ffn_down,
+                                            Some(PuliLayerProjs { wq, wk, wv, wgate, ffn_gate, ffn_up }),
+                                        )
+                                    } else {
+                                        let wqkv_gate = MgLinear::load_from_cache(&mut br)?;
+                                        let wo = MgLinear::load_from_cache(&mut br)?;
+                                        let ffn_gate_up = MgLinear::load_from_cache(&mut br)?;
+                                        let ffn_down = MgLinear::load_from_cache(&mut br)?;
+                                        (Some(wqkv_gate), wo, Some(ffn_gate_up), ffn_down, None)
+                                    };
+                                    let kv_elems = n_head_kv * kv_cap * head_dim;
+                                    let k_cache = DeviceBuffer::<u16>::alloc_zeroed(kv_elems)?;
+                                    let v_cache = DeviceBuffer::<u16>::alloc_zeroed(kv_elems)?;
+                                    layers.push(MgLayer {
+                                        is_full, kv_cap, input_norm, post_attn_norm, pre_ff_norm, post_ff_norm,
+                                        wqkv_gate, wo, ffn_gate_up, ffn_down, puli, k_cache, v_cache,
+                                    });
+                                    if (il + 1) % 13 == 0 {
+                                        eprintln!("  fast-loaded {}/{} layers ({:.1}s)...", il + 1, n_layer, t0.elapsed().as_secs_f64());
+                                    }
                                 }
+                                final_norm_opt = Some(read_dev_buf(&mut br)?);
+                                lm_head_opt = Some(MgLinear::load_from_cache(&mut br)?);
+                                loaded_from_cache = true;
                             }
-                            final_norm_opt = Some(read_dev_buf(&mut br)?);
-                            lm_head_opt = Some(MgLinear::load_from_cache(&mut br)?);
-                            loaded_from_cache = true;
                         }
                     }
                 }
             }
         }
 
-        let (embd_q, embd_s, final_norm, lm_head) = if loaded_from_cache {
-            (embd_q_opt.unwrap(), embd_s_opt.unwrap(), final_norm_opt.unwrap(), lm_head_opt.unwrap())
+        let (embd, final_norm, lm_head) = if loaded_from_cache {
+            (embd_opt.unwrap(), final_norm_opt.unwrap(), lm_head_opt.unwrap())
+        } else if is_puli {
+            // 1. Embedding (Q4_1 + FWHT-512 + token_embd.in_scale)
+            let embd_packed = PackedQ41Group32Weight::from_gguf_q4_1(&gguf, "token_embd.weight")?;
+            let embd_in_scale = DeviceBuffer::from_slice(&gguf.read_f32_tensor("token_embd.in_scale")?)?;
+            let embd = MgEmbedding::PuliQ41 {
+                q: DeviceBuffer::from_slice(&embd_packed.q_data)?,
+                dm: DeviceBuffer::from_slice(&embd_packed.dm)?,
+                in_scale: embd_in_scale,
+            };
+
+            // 2. 52 Layers (llama.cpp GGUF は centered Norm が +1.0 済みなので -1.0 して既存カーネルへ完全一致させる!)
+            let read_norm_minus_1 = |name: &str| -> Result<DeviceBuffer<f32>, String> {
+                let mut v = gguf.read_f32_tensor(name)?;
+                for x in &mut v {
+                    *x -= 1.0f32;
+                }
+                DeviceBuffer::from_slice(&v)
+            };
+
+            for il in 0..n_layer {
+                let pfx = format!("blk.{}", il);
+                let is_full = layer_is_full[il];
+                let kv_cap = if is_full { max_ctx } else { sliding_window };
+
+                let input_norm = read_norm_minus_1(&format!("{}.attn_norm.weight", pfx))?;
+                let post_attn_norm = read_norm_minus_1(&format!("{}.post_attention_norm.weight", pfx))?;
+                let pre_ff_norm = read_norm_minus_1(&format!("{}.ffn_norm.weight", pfx))?;
+                let post_ff_norm = read_norm_minus_1(&format!("{}.post_ffw_norm.weight", pfx))?;
+
+                // llama.cpp GGUF の attn_q / attn_k は GGML_ROPE_TYPE_NORM (interleaved) 行順のため、
+                // ロード時に NEOX (half-split) 行順へ戻して既存 RoPE カーネルを 0 コストで完全一致させる!
+                let wq = MgLinear::load_puli(
+                    &gguf,
+                    &format!("{}.attn_q.weight", pfx),
+                    Some(&format!("{}.attn_q.in_scale", pfx)),
+                    Some(&format!("{}.attn_q.out_scale", pfx)),
+                    Some(head_dim),
+                )?;
+                let wk = MgLinear::load_puli(
+                    &gguf,
+                    &format!("{}.attn_k.weight", pfx),
+                    Some(&format!("{}.attn_k.in_scale", pfx)),
+                    None,
+                    Some(head_dim),
+                )?;
+                let wv = MgLinear::load_puli(
+                    &gguf,
+                    &format!("{}.attn_v.weight", pfx),
+                    Some(&format!("{}.attn_v.in_scale", pfx)),
+                    None,
+                    None,
+                )?;
+                let wgate = MgLinear::load_puli(
+                    &gguf,
+                    &format!("{}.attn_gate.weight", pfx),
+                    Some(&format!("{}.attn_gate.in_scale", pfx)),
+                    Some(&format!("{}.attn_gate.out_scale", pfx)),
+                    None,
+                )?;
+                let wo = MgLinear::load_puli(
+                    &gguf,
+                    &format!("{}.attn_output.weight", pfx),
+                    Some(&format!("{}.attn_output.in_scale", pfx)),
+                    Some(&format!("{}.attn_output.out_scale", pfx)),
+                    None,
+                )?;
+                let ffn_gate = MgLinear::load_puli(
+                    &gguf,
+                    &format!("{}.ffn_gate.weight", pfx),
+                    Some(&format!("{}.ffn_gate.in_scale", pfx)),
+                    Some(&format!("{}.ffn_gate.out_scale", pfx)),
+                    None,
+                )?;
+                let ffn_up = MgLinear::load_puli(
+                    &gguf,
+                    &format!("{}.ffn_up.weight", pfx),
+                    Some(&format!("{}.ffn_up.in_scale", pfx)),
+                    Some(&format!("{}.ffn_up.out_scale", pfx)),
+                    None,
+                )?;
+                let ffn_down = MgLinear::load_puli(
+                    &gguf,
+                    &format!("{}.ffn_down.weight", pfx),
+                    Some(&format!("{}.ffn_down.in_scale", pfx)),
+                    Some(&format!("{}.ffn_down.out_scale", pfx)),
+                    None,
+                )?;
+
+                let kv_elems = n_head_kv * kv_cap * head_dim;
+                let k_cache = DeviceBuffer::<u16>::alloc_zeroed(kv_elems)?;
+                let v_cache = DeviceBuffer::<u16>::alloc_zeroed(kv_elems)?;
+
+                layers.push(MgLayer {
+                    is_full,
+                    kv_cap,
+                    input_norm,
+                    post_attn_norm,
+                    pre_ff_norm,
+                    post_ff_norm,
+                    wqkv_gate: None,
+                    wo,
+                    ffn_gate_up: None,
+                    ffn_down,
+                    puli: Some(PuliLayerProjs {
+                        wq,
+                        wk,
+                        wv,
+                        wgate,
+                        ffn_gate,
+                        ffn_up,
+                    }),
+                    k_cache,
+                    v_cache,
+                });
+                if (il + 1) % 13 == 0 {
+                    eprintln!("  loaded {}/{} layers ({:.1}s)...", il + 1, n_layer, t0.elapsed().as_secs_f64());
+                }
+            }
+
+            // 3. Final Plain Norm + LM Head (Q4_1 + FWHT-512 + output.in_scale)
+            let final_norm = DeviceBuffer::from_slice(&gguf.read_f32_tensor("output_norm.weight")?)?;
+            let lm_head = MgLinear::load_puli(
+                &gguf,
+                "output.weight",
+                Some("output.in_scale"),
+                None,
+                None,
+            )?;
+
+            if let Some(ref cpath) = cache_env {
+                let tmp_path = format!("{}.tmp", cpath);
+                eprintln!("Writing pre-packed Loyal Puli cache to {}...", cpath);
+                let tc = Instant::now();
+                let file = File::create(&tmp_path).map_err(|e| format!("create cache {}: {}", tmp_path, e))?;
+                let mut bw = BufWriter::with_capacity(8 * 1024 * 1024, file);
+                bw.write_all(MG_PULI_CACHE_MAGIC).map_err(|e| format!("cache magic: {}", e))?;
+                write_u64_le(&mut bw, n_layer as u64)?;
+                write_u64_le(&mut bw, n_embd as u64)?;
+                write_u64_le(&mut bw, n_ff as u64)?;
+                write_u64_le(&mut bw, n_vocab as u64)?;
+                write_u64_le(&mut bw, 2)?;
+                embd.save_to_cache(&mut bw)?;
+                for layer in &layers {
+                    write_dev_buf(&mut bw, &layer.input_norm)?;
+                    write_dev_buf(&mut bw, &layer.post_attn_norm)?;
+                    write_dev_buf(&mut bw, &layer.pre_ff_norm)?;
+                    write_dev_buf(&mut bw, &layer.post_ff_norm)?;
+                    let p = layer.puli.as_ref().unwrap();
+                    p.wq.save_to_cache(&mut bw)?;
+                    p.wk.save_to_cache(&mut bw)?;
+                    p.wv.save_to_cache(&mut bw)?;
+                    p.wgate.save_to_cache(&mut bw)?;
+                    layer.wo.save_to_cache(&mut bw)?;
+                    p.ffn_gate.save_to_cache(&mut bw)?;
+                    p.ffn_up.save_to_cache(&mut bw)?;
+                    layer.ffn_down.save_to_cache(&mut bw)?;
+                }
+                write_dev_buf(&mut bw, &final_norm)?;
+                lm_head.save_to_cache(&mut bw)?;
+                bw.flush().map_err(|e| format!("cache flush: {}", e))?;
+                drop(bw);
+                fs::rename(&tmp_path, cpath).map_err(|e| format!("cache rename: {}", e))?;
+                eprintln!("Saved pre-packed cache in {:.1}s!", tc.elapsed().as_secs_f64());
+            }
+
+            (embd, final_norm, lm_head)
         } else {
             // 1. Embedding -> Group-32 Q4_0 VRAM 常駐 (~0.76 GB)
             let embd_packed = PackedQ4Group32Weight::from_gguf_f16_concat(
@@ -1681,10 +2345,11 @@ impl MuseGlimmerEngine {
                     post_attn_norm,
                     pre_ff_norm,
                     post_ff_norm,
-                    wqkv_gate,
+                    wqkv_gate: Some(wqkv_gate),
                     wo,
-                    ffn_gate_up,
+                    ffn_gate_up: Some(ffn_gate_up),
                     ffn_down,
+                    puli: None,
                     k_cache,
                     v_cache,
                 });
@@ -1716,9 +2381,9 @@ impl MuseGlimmerEngine {
                     write_dev_buf(&mut bw, &layer.post_attn_norm)?;
                     write_dev_buf(&mut bw, &layer.pre_ff_norm)?;
                     write_dev_buf(&mut bw, &layer.post_ff_norm)?;
-                    layer.wqkv_gate.save_to_cache(&mut bw)?;
+                    layer.wqkv_gate.as_ref().unwrap().save_to_cache(&mut bw)?;
                     layer.wo.save_to_cache(&mut bw)?;
-                    layer.ffn_gate_up.save_to_cache(&mut bw)?;
+                    layer.ffn_gate_up.as_ref().unwrap().save_to_cache(&mut bw)?;
                     layer.ffn_down.save_to_cache(&mut bw)?;
                 }
                 write_dev_buf(&mut bw, &final_norm)?;
@@ -1729,7 +2394,7 @@ impl MuseGlimmerEngine {
                 eprintln!("Saved pre-packed cache in {:.1}s!", tc.elapsed().as_secs_f64());
             }
 
-            (embd_q, embd_s, final_norm, lm_head)
+            (MgEmbedding::Q40 { q: embd_q, s: embd_s }, final_norm, lm_head)
         };
 
         let q_dim = n_head * head_dim;
@@ -1770,8 +2435,8 @@ impl MuseGlimmerEngine {
             output_multiplier,
             final_logit_softcapping,
             max_ctx,
-            embd_q,
-            embd_s,
+            is_puli,
+            embd,
             hadamard_signs,
             layers,
             final_norm,
@@ -1823,8 +2488,7 @@ impl MuseGlimmerEngine {
             ctx_len,
             draft_block_size,
             num_draft,
-            self.embd_q.as_ptr(),
-            self.embd_s.as_ptr(),
+            &self.embd,
             self.rms_eps,
             &self.lm_head,
             self.use_graph,
@@ -1853,20 +2517,13 @@ impl MuseGlimmerEngine {
             .as_mut()
             .ok_or_else(|| "enqueue_verify_body requires DFlash-2 workspace".to_string())?;
 
-        // 1. Batch Embedding (Q4_0) + Weightless RMSNorm -> df.h [B, n_embd]
-        check_cuda(
-            unsafe {
-                mg_q4_0_embd_norm_batch(
-                    self.embd_q.as_ptr(),
-                    self.embd_s.as_ptr(),
-                    df.d_tokens.as_ptr(),
-                    df.h.as_mut_ptr(),
-                    b as i32,
-                    self.n_embd as i32,
-                    self.rms_eps,
-                )
-            },
-            "mg_v_embd",
+        // 1. Batch Embedding (Q4_0 or Puli Q4_1+FWHT+in_scale) + Weightless RMSNorm -> df.h [B, n_embd]
+        self.embd.lookup_batch(
+            df.d_tokens.as_ptr(),
+            df.h.as_mut_ptr(),
+            b,
+            self.n_embd,
+            self.rms_eps,
         )?;
 
         // Layer 0 input_layernorm -> df.h_norm
@@ -1885,34 +2542,49 @@ impl MuseGlimmerEngine {
         )?;
 
         let num_taps = df.target_layer_ids.len();
+        let q_dim = self.n_head * self.head_dim;
+        let kv_dim = self.n_head_kv * self.head_dim;
+        let qkvg_stride = q_dim * 2 + kv_dim * 2;
 
-        // 2. 52 Target Layers (Outer-Product H2 + T-MAC Batch-B + Split-KV Verify Attention, 100% Graph 互換!)
+        // 2. 52 Target Layers (Outer-Product H2 + T-MAC/TQ1_G Batch-B + Split-KV Verify Attention, 100% Graph 互換!)
         for il in 0..self.n_layer {
             let layer = &self.layers[il];
 
-            let attn_in = if layer.wqkv_gate.hadamard {
-                check_cuda(
-                    unsafe {
-                        mg_fwht512_batch_f32(
-                            df.h_norm.as_ptr(),
-                            signs512,
-                            df.x_rot.as_mut_ptr(),
-                            b as i32,
-                            self.n_embd as i32,
-                        )
-                    },
-                    "mg_v_qkv_fwht",
-                )?;
-                df.x_rot.as_ptr()
+            if let Some(ref p) = layer.puli {
+                p.wq.run_puli_verify(df.h_norm.as_ptr(), df.x_rot.as_mut_ptr(), df.x_f16.as_mut_ptr(), df.attn_out.as_mut_ptr(), b)?;
+                check_cuda(unsafe { puli_pack_strided_f32(df.attn_out.as_ptr(), df.qkv.as_mut_ptr(), b as i32, q_dim as i32, 0, qkvg_stride as i32) }, "puli_v_pack_q")?;
+                p.wk.run_puli_verify(df.h_norm.as_ptr(), df.x_rot.as_mut_ptr(), df.x_f16.as_mut_ptr(), df.attn_out.as_mut_ptr(), b)?;
+                check_cuda(unsafe { puli_pack_strided_f32(df.attn_out.as_ptr(), df.qkv.as_mut_ptr(), b as i32, kv_dim as i32, q_dim as i32, qkvg_stride as i32) }, "puli_v_pack_k")?;
+                p.wv.run_puli_verify(df.h_norm.as_ptr(), df.x_rot.as_mut_ptr(), df.x_f16.as_mut_ptr(), df.attn_out.as_mut_ptr(), b)?;
+                check_cuda(unsafe { puli_pack_strided_f32(df.attn_out.as_ptr(), df.qkv.as_mut_ptr(), b as i32, kv_dim as i32, (q_dim + kv_dim) as i32, qkvg_stride as i32) }, "puli_v_pack_v")?;
+                p.wgate.run_puli_verify(df.h_norm.as_ptr(), df.x_rot.as_mut_ptr(), df.x_f16.as_mut_ptr(), df.attn_out.as_mut_ptr(), b)?;
+                check_cuda(unsafe { puli_pack_strided_f32(df.attn_out.as_ptr(), df.qkv.as_mut_ptr(), b as i32, q_dim as i32, (q_dim + 2 * kv_dim) as i32, qkvg_stride as i32) }, "puli_v_pack_g")?;
             } else {
-                df.h_norm.as_ptr()
-            };
-            layer.wqkv_gate.run_verify_batch(
-                attn_in,
-                df.x_f16.as_mut_ptr(),
-                df.qkv.as_mut_ptr(),
-                b,
-            )?;
+                let wqkv_gate = layer.wqkv_gate.as_ref().unwrap();
+                let attn_in = if wqkv_gate.hadamard {
+                    check_cuda(
+                        unsafe {
+                            mg_fwht512_batch_f32(
+                                df.h_norm.as_ptr(),
+                                signs512,
+                                df.x_rot.as_mut_ptr(),
+                                b as i32,
+                                self.n_embd as i32,
+                            )
+                        },
+                        "mg_v_qkv_fwht",
+                    )?;
+                    df.x_rot.as_ptr()
+                } else {
+                    df.h_norm.as_ptr()
+                };
+                wqkv_gate.run_verify_batch(
+                    attn_in,
+                    df.x_f16.as_mut_ptr(),
+                    df.qkv.as_mut_ptr(),
+                    b,
+                )?;
+            }
 
             check_cuda(
                 unsafe {
@@ -1958,29 +2630,39 @@ impl MuseGlimmerEngine {
                 "mg_v_attn_splitkv",
             )?;
 
-            let wo_in = if layer.wo.hadamard {
-                check_cuda(
-                    unsafe {
-                        mg_fwht512_batch_f32(
-                            df.attn_out.as_ptr(),
-                            signs512,
-                            df.x_rot.as_mut_ptr(),
-                            b as i32,
-                            (self.n_head * self.head_dim) as i32,
-                        )
-                    },
-                    "mg_v_wo_fwht",
+            if layer.wo.in_scale.is_some() {
+                layer.wo.run_puli_verify(
+                    df.attn_out.as_ptr(),
+                    df.x_rot.as_mut_ptr(),
+                    df.x_f16.as_mut_ptr(),
+                    df.proj_out.as_mut_ptr(),
+                    b,
                 )?;
-                df.x_rot.as_ptr()
             } else {
-                df.attn_out.as_ptr()
-            };
-            layer.wo.run_verify_batch(
-                wo_in,
-                df.x_f16.as_mut_ptr(),
-                df.proj_out.as_mut_ptr(),
-                b,
-            )?;
+                let wo_in = if layer.wo.hadamard {
+                    check_cuda(
+                        unsafe {
+                            mg_fwht512_batch_f32(
+                                df.attn_out.as_ptr(),
+                                signs512,
+                                df.x_rot.as_mut_ptr(),
+                                b as i32,
+                                (self.n_head * self.head_dim) as i32,
+                            )
+                        },
+                        "mg_v_wo_fwht",
+                    )?;
+                    df.x_rot.as_ptr()
+                } else {
+                    df.attn_out.as_ptr()
+                };
+                layer.wo.run_verify_batch(
+                    wo_in,
+                    df.x_f16.as_mut_ptr(),
+                    df.proj_out.as_mut_ptr(),
+                    b,
+                )?;
+            }
 
             check_cuda(
                 unsafe {
@@ -2000,88 +2682,116 @@ impl MuseGlimmerEngine {
                 "mg_v_post_attn",
             )?;
 
-            let mlp_in = if layer.ffn_gate_up.hadamard {
+            if let Some(ref p) = layer.puli {
+                let gate_ptr = df.ffn_gate_up.as_mut_ptr();
+                let up_ptr = unsafe { gate_ptr.add(b * self.n_ff) };
+                p.ffn_gate.run_puli_verify(df.h_norm.as_ptr(), df.x_rot.as_mut_ptr(), df.x_f16.as_mut_ptr(), gate_ptr, b)?;
+                p.ffn_up.run_puli_verify(df.h_norm.as_ptr(), df.x_rot.as_mut_ptr(), df.x_f16.as_mut_ptr(), up_ptr, b)?;
+                let down_sc = layer.ffn_down.in_scale.as_ref().map_or(ptr::null(), |s| s.as_ptr());
                 check_cuda(
                     unsafe {
-                        mg_fwht512_batch_f32(
-                            df.h_norm.as_ptr(),
-                            signs512,
+                        puli_swiglu_scale_fwht512_batch_f32(
+                            gate_ptr,
+                            up_ptr,
+                            down_sc,
                             df.x_rot.as_mut_ptr(),
                             b as i32,
-                            self.n_embd as i32,
+                            self.n_ff as i32,
                         )
                     },
-                    "mg_v_ffn_fwht",
+                    "puli_v_swiglu",
                 )?;
-                df.x_rot.as_ptr()
+                layer.ffn_down.run_verify_batch(
+                    df.x_rot.as_ptr(),
+                    df.x_f16.as_mut_ptr(),
+                    df.proj_out.as_mut_ptr(),
+                    b,
+                )?;
             } else {
-                df.h_norm.as_ptr()
-            };
-            layer.ffn_gate_up.run_verify_batch(
-                mlp_in,
-                df.x_f16.as_mut_ptr(),
-                df.ffn_gate_up.as_mut_ptr(),
-                b,
-            )?;
+                let ffn_gate_up = layer.ffn_gate_up.as_ref().unwrap();
+                let mlp_in = if ffn_gate_up.hadamard {
+                    check_cuda(
+                        unsafe {
+                            mg_fwht512_batch_f32(
+                                df.h_norm.as_ptr(),
+                                signs512,
+                                df.x_rot.as_mut_ptr(),
+                                b as i32,
+                                self.n_embd as i32,
+                            )
+                        },
+                        "mg_v_ffn_fwht",
+                    )?;
+                    df.x_rot.as_ptr()
+                } else {
+                    df.h_norm.as_ptr()
+                };
+                ffn_gate_up.run_verify_batch(
+                    mlp_in,
+                    df.x_f16.as_mut_ptr(),
+                    df.ffn_gate_up.as_mut_ptr(),
+                    b,
+                )?;
 
-            if layer.ffn_down.hadamard {
-                check_cuda(
-                    unsafe {
-                        mg_swiglu_fwht512_batch_f32(
-                            df.ffn_gate_up.as_ptr(),
-                            signs512,
-                            df.x_rot.as_mut_ptr(),
-                            b as i32,
-                            self.n_ff as i32,
-                            1,
-                        )
-                    },
-                    "mg_v_swiglu_fwht",
-                )?;
-                layer.ffn_down.run_verify_batch(
-                    df.x_rot.as_ptr(),
-                    df.x_f16.as_mut_ptr(),
-                    df.proj_out.as_mut_ptr(),
-                    b,
-                )?;
-            } else if b > 1 && matches!(layer.ffn_down.kind, MgWeightKind::Q4 { .. }) {
-                check_cuda(
-                    unsafe {
-                        mg_swiglu_to_f16_scaled_batch(
-                            df.ffn_gate_up.as_ptr(),
-                            df.x_f16.as_mut_ptr(),
-                            b as i32,
-                            self.n_ff as i32,
-                            1.0f32 / 16.0f32,
-                        )
-                    },
-                    "mg_v_swiglu_f16",
-                )?;
-                layer.ffn_down.run_q4_pre_scaled(
-                    df.x_f16.as_ptr(),
-                    df.proj_out.as_mut_ptr(),
-                    b,
-                )?;
-            } else {
-                check_cuda(
-                    unsafe {
-                        mg_swiglu_fwht512_batch_f32(
-                            df.ffn_gate_up.as_ptr(),
-                            ptr::null(),
-                            df.x_rot.as_mut_ptr(),
-                            b as i32,
-                            self.n_ff as i32,
-                            0,
-                        )
-                    },
-                    "mg_v_swiglu",
-                )?;
-                layer.ffn_down.run_verify_batch(
-                    df.x_rot.as_ptr(),
-                    df.x_f16.as_mut_ptr(),
-                    df.proj_out.as_mut_ptr(),
-                    b,
-                )?;
+                if layer.ffn_down.hadamard {
+                    check_cuda(
+                        unsafe {
+                            mg_swiglu_fwht512_batch_f32(
+                                df.ffn_gate_up.as_ptr(),
+                                signs512,
+                                df.x_rot.as_mut_ptr(),
+                                b as i32,
+                                self.n_ff as i32,
+                                1,
+                            )
+                        },
+                        "mg_v_swiglu_fwht",
+                    )?;
+                    layer.ffn_down.run_verify_batch(
+                        df.x_rot.as_ptr(),
+                        df.x_f16.as_mut_ptr(),
+                        df.proj_out.as_mut_ptr(),
+                        b,
+                    )?;
+                } else if b > 1 && matches!(layer.ffn_down.kind, MgWeightKind::Q4 { .. }) {
+                    check_cuda(
+                        unsafe {
+                            mg_swiglu_to_f16_scaled_batch(
+                                df.ffn_gate_up.as_ptr(),
+                                df.x_f16.as_mut_ptr(),
+                                b as i32,
+                                self.n_ff as i32,
+                                1.0f32 / 16.0f32,
+                            )
+                        },
+                        "mg_v_swiglu_f16",
+                    )?;
+                    layer.ffn_down.run_q4_pre_scaled(
+                        df.x_f16.as_ptr(),
+                        df.proj_out.as_mut_ptr(),
+                        b,
+                    )?;
+                } else {
+                    check_cuda(
+                        unsafe {
+                            mg_swiglu_fwht512_batch_f32(
+                                df.ffn_gate_up.as_ptr(),
+                                ptr::null(),
+                                df.x_rot.as_mut_ptr(),
+                                b as i32,
+                                self.n_ff as i32,
+                                0,
+                            )
+                        },
+                        "mg_v_swiglu",
+                    )?;
+                    layer.ffn_down.run_verify_batch(
+                        df.x_rot.as_ptr(),
+                        df.x_f16.as_mut_ptr(),
+                        df.proj_out.as_mut_ptr(),
+                        b,
+                    )?;
+                }
             }
 
             let (next_w, next_is_centered) = if il + 1 < self.n_layer {
@@ -2125,9 +2835,10 @@ impl MuseGlimmerEngine {
             }
         }
 
-        // 3. Batch LM Head (Outer-Product H2 Q8_0) + Softcap + Batch Argmax
-        self.lm_head.run_verify_batch(
+        // 3. Batch LM Head (Outer-Product H2 Q8_0 or Puli Q4_1) + Softcap + Batch Argmax
+        self.lm_head.run_puli_verify(
             df.h_norm.as_ptr(),
+            df.x_rot.as_mut_ptr(),
             df.x_f16.as_mut_ptr(),
             df.logits.as_mut_ptr(),
             b,
@@ -2258,19 +2969,12 @@ impl MuseGlimmerEngine {
         let q_dim = self.n_head * self.head_dim;
         let kv_dim = self.n_head_kv * self.head_dim;
 
-        // 1. Embedding Lookup (VRAM Q4_0) + Weightless RMSNorm -> ws.x
-        check_cuda(
-            unsafe {
-                mg_q4_0_embd_norm_lookup(
-                    self.embd_q.as_ptr(),
-                    self.embd_s.as_ptr(),
-                    self.ws.d_token_id.as_ptr(),
-                    self.ws.x.as_mut_ptr(),
-                    self.n_embd as i32,
-                    self.rms_eps,
-                )
-            },
-            "mg_embd_norm",
+        // 1. Embedding Lookup (VRAM Q4_0 or Puli Q4_1+FWHT+in_scale) + Weightless RMSNorm -> ws.x
+        self.embd.lookup_one(
+            self.ws.d_token_id.as_ptr(),
+            self.ws.x.as_mut_ptr(),
+            self.n_embd,
+            self.rms_eps,
         )?;
 
         // Layer 0 input_layernorm -> ws.x_norm
@@ -2289,30 +2993,39 @@ impl MuseGlimmerEngine {
 
         // 2. 52 Decoder Layers
         for il in 0..self.n_layer {
-            // 2a. QKV + Gate 水平融合 GEMV
-            let attn_x_ptr = if self.layers[il].wqkv_gate.hadamard {
-                check_cuda(
-                    unsafe {
-                        mg_fwht512_zero(
-                            self.ws.x_norm.as_ptr(),
-                            signs512,
-                            self.ws.x_rot.as_mut_ptr(),
-                            self.n_embd as i32,
-                            self.ws.qkvg_buf.as_mut_ptr(),
-                            self.layers[il].wqkv_gate.m as i32,
-                        )
-                    },
-                    "mg_attn_fwht",
-                )?;
-                self.ws.x_rot.as_ptr()
+            // 2a. QKV + Gate
+            if let Some(ref p) = self.layers[il].puli {
+                let qkvg_ptr = self.ws.qkvg_buf.as_mut_ptr();
+                p.wq.run_puli_1(self.ws.x_norm.as_ptr(), self.ws.x_rot.as_mut_ptr(), qkvg_ptr)?;
+                p.wk.run_puli_1(self.ws.x_norm.as_ptr(), self.ws.x_rot.as_mut_ptr(), unsafe { qkvg_ptr.add(q_dim) })?;
+                p.wv.run_puli_1(self.ws.x_norm.as_ptr(), self.ws.x_rot.as_mut_ptr(), unsafe { qkvg_ptr.add(q_dim + kv_dim) })?;
+                p.wgate.run_puli_1(self.ws.x_norm.as_ptr(), self.ws.x_rot.as_mut_ptr(), unsafe { qkvg_ptr.add(q_dim + 2 * kv_dim) })?;
             } else {
-                self.ws.x_norm.as_ptr()
-            };
-            self.layers[il].wqkv_gate.run(
-                attn_x_ptr,
-                self.ws.qkvg_buf.as_mut_ptr(),
-                self.layers[il].wqkv_gate.hadamard,
-            )?;
+                let wqkv_gate = self.layers[il].wqkv_gate.as_ref().unwrap();
+                let attn_x_ptr = if wqkv_gate.hadamard {
+                    check_cuda(
+                        unsafe {
+                            mg_fwht512_zero(
+                                self.ws.x_norm.as_ptr(),
+                                signs512,
+                                self.ws.x_rot.as_mut_ptr(),
+                                self.n_embd as i32,
+                                self.ws.qkvg_buf.as_mut_ptr(),
+                                wqkv_gate.m as i32,
+                            )
+                        },
+                        "mg_attn_fwht",
+                    )?;
+                    self.ws.x_rot.as_ptr()
+                } else {
+                    self.ws.x_norm.as_ptr()
+                };
+                wqkv_gate.run(
+                    attn_x_ptr,
+                    self.ws.qkvg_buf.as_mut_ptr(),
+                    wqkv_gate.hadamard,
+                )?;
+            }
 
             // 2b. QK-Norm + qk_scale_factor + Sliding-only RoPE + KV Cache write
             check_cuda(
@@ -2360,29 +3073,37 @@ impl MuseGlimmerEngine {
             )?;
 
             // 2d. Output Projection (wo)
-            let wo_in = if self.layers[il].wo.hadamard {
-                check_cuda(
-                    unsafe {
-                        mg_fwht512_zero(
-                            self.ws.attn_out.as_ptr(),
-                            signs512,
-                            self.ws.x_rot.as_mut_ptr(),
-                            q_dim as i32,
-                            self.ws.proj_out.as_mut_ptr(),
-                            self.n_embd as i32,
-                        )
-                    },
-                    "mg_wo_fwht",
+            if self.layers[il].wo.in_scale.is_some() {
+                self.layers[il].wo.run_puli_1(
+                    self.ws.attn_out.as_ptr(),
+                    self.ws.x_rot.as_mut_ptr(),
+                    self.ws.proj_out.as_mut_ptr(),
                 )?;
-                self.ws.x_rot.as_ptr()
             } else {
-                self.ws.attn_out.as_ptr()
-            };
-            self.layers[il].wo.run(
-                wo_in,
-                self.ws.proj_out.as_mut_ptr(),
-                self.layers[il].wo.hadamard,
-            )?;
+                let wo_in = if self.layers[il].wo.hadamard {
+                    check_cuda(
+                        unsafe {
+                            mg_fwht512_zero(
+                                self.ws.attn_out.as_ptr(),
+                                signs512,
+                                self.ws.x_rot.as_mut_ptr(),
+                                q_dim as i32,
+                                self.ws.proj_out.as_mut_ptr(),
+                                self.n_embd as i32,
+                            )
+                        },
+                        "mg_wo_fwht",
+                    )?;
+                    self.ws.x_rot.as_ptr()
+                } else {
+                    self.ws.attn_out.as_ptr()
+                };
+                self.layers[il].wo.run(
+                    wo_in,
+                    self.ws.proj_out.as_mut_ptr(),
+                    self.layers[il].wo.hadamard,
+                )?;
+            }
 
             // 2e. Sandwich Norm: x += post_attn_norm(proj_out) -> x_norm = pre_ff_norm(x)
             check_cuda(
@@ -2402,71 +3123,98 @@ impl MuseGlimmerEngine {
                 "mg_post_attn_pre_ff",
             )?;
 
-            // 2f. MLP Gate + Up (T-MAC 3値 水平融合!)
-            let ffn_in = if self.layers[il].ffn_gate_up.hadamard {
+            // 2f..2h. MLP Gate + Up + SwiGLU + Down
+            if let Some(ref p) = self.layers[il].puli {
+                let gate_ptr = self.ws.ffn_gate_up.as_mut_ptr();
+                let up_ptr = unsafe { gate_ptr.add(self.n_ff) };
+                p.ffn_gate.run_puli_1(self.ws.x_norm.as_ptr(), self.ws.x_rot.as_mut_ptr(), gate_ptr)?;
+                p.ffn_up.run_puli_1(self.ws.x_norm.as_ptr(), self.ws.x_rot.as_mut_ptr(), up_ptr)?;
+                let down_sc = self.layers[il].ffn_down.in_scale.as_ref().map_or(ptr::null(), |s| s.as_ptr());
                 check_cuda(
                     unsafe {
-                        mg_fwht512_zero(
-                            self.ws.x_norm.as_ptr(),
-                            signs512,
+                        puli_swiglu_scale_fwht512_batch_f32(
+                            gate_ptr,
+                            up_ptr,
+                            down_sc,
                             self.ws.x_rot.as_mut_ptr(),
-                            self.n_embd as i32,
-                            self.ws.ffn_gate_up.as_mut_ptr(),
-                            (self.n_ff * 2) as i32,
-                        )
-                    },
-                    "mg_ffn_fwht",
-                )?;
-                self.ws.x_rot.as_ptr()
-            } else {
-                self.ws.x_norm.as_ptr()
-            };
-            self.layers[il].ffn_gate_up.run(
-                ffn_in,
-                self.ws.ffn_gate_up.as_mut_ptr(),
-                self.layers[il].ffn_gate_up.hadamard,
-            )?;
-
-            // 2g. SwiGLU + FWHT-512 + proj_out ゼロクリア完全 1 カーネル融合!
-            let ffn_gate_ptr = self.ws.ffn_gate_up.as_ptr();
-            let ffn_up_ptr = unsafe { ffn_gate_ptr.add(self.n_ff) };
-            let down_in = if self.layers[il].ffn_down.hadamard {
-                check_cuda(
-                    unsafe {
-                        mg_swiglu_fwht512_zero(
-                            ffn_gate_ptr,
-                            ffn_up_ptr,
-                            signs512,
-                            self.ws.x_rot.as_mut_ptr(),
-                            self.n_ff as i32,
-                            self.ws.proj_out.as_mut_ptr(),
-                            self.n_embd as i32,
-                        )
-                    },
-                    "mg_swiglu_fwht",
-                )?;
-                self.ws.x_rot.as_ptr()
-            } else {
-                check_cuda(
-                    unsafe {
-                        qwen35_swiglu(
-                            ffn_gate_ptr,
-                            ffn_up_ptr,
-                            self.ws.x_rot.as_mut_ptr(),
+                            1,
                             self.n_ff as i32,
                         )
                     },
-                    "mg_swiglu",
+                    "puli_swiglu_1",
                 )?;
-                self.ws.x_rot.as_ptr()
-            };
+                self.layers[il].ffn_down.run(
+                    self.ws.x_rot.as_ptr(),
+                    self.ws.proj_out.as_mut_ptr(),
+                    false,
+                )?;
+            } else {
+                let ffn_gate_up = self.layers[il].ffn_gate_up.as_ref().unwrap();
+                let ffn_in = if ffn_gate_up.hadamard {
+                    check_cuda(
+                        unsafe {
+                            mg_fwht512_zero(
+                                self.ws.x_norm.as_ptr(),
+                                signs512,
+                                self.ws.x_rot.as_mut_ptr(),
+                                self.n_embd as i32,
+                                self.ws.ffn_gate_up.as_mut_ptr(),
+                                (self.n_ff * 2) as i32,
+                            )
+                        },
+                        "mg_ffn_fwht",
+                    )?;
+                    self.ws.x_rot.as_ptr()
+                } else {
+                    self.ws.x_norm.as_ptr()
+                };
+                ffn_gate_up.run(
+                    ffn_in,
+                    self.ws.ffn_gate_up.as_mut_ptr(),
+                    ffn_gate_up.hadamard,
+                )?;
 
-            // 2h. MLP Down (T-MAC 3値!)
-            self.layers[il].ffn_down.run(
-                down_in,
-                self.ws.proj_out.as_mut_ptr(),
-                self.layers[il].ffn_down.hadamard,
-            )?;
+                // 2g. SwiGLU + FWHT-512 + proj_out ゼロクリア完全 1 カーネル融合!
+                let ffn_gate_ptr = self.ws.ffn_gate_up.as_ptr();
+                let ffn_up_ptr = unsafe { ffn_gate_ptr.add(self.n_ff) };
+                let down_in = if self.layers[il].ffn_down.hadamard {
+                    check_cuda(
+                        unsafe {
+                            mg_swiglu_fwht512_zero(
+                                ffn_gate_ptr,
+                                ffn_up_ptr,
+                                signs512,
+                                self.ws.x_rot.as_mut_ptr(),
+                                self.n_ff as i32,
+                                self.ws.proj_out.as_mut_ptr(),
+                                self.n_embd as i32,
+                            )
+                        },
+                        "mg_swiglu_fwht",
+                    )?;
+                    self.ws.x_rot.as_ptr()
+                } else {
+                    check_cuda(
+                        unsafe {
+                            qwen35_swiglu(
+                                ffn_gate_ptr,
+                                ffn_up_ptr,
+                                self.ws.x_rot.as_mut_ptr(),
+                                self.n_ff as i32,
+                            )
+                        },
+                        "mg_swiglu",
+                    )?;
+                    self.ws.x_rot.as_ptr()
+                };
+
+                // 2h. MLP Down (T-MAC 3値!)
+                self.layers[il].ffn_down.run(
+                    down_in,
+                    self.ws.proj_out.as_mut_ptr(),
+                    self.layers[il].ffn_down.hadamard,
+                )?;
+            }
 
             // 2i. Sandwich Norm: x += post_ff_norm(proj_out) -> next input_norm (or final plain norm!)
             let (next_w, next_is_centered) = if il + 1 < self.n_layer {
@@ -2492,10 +3240,13 @@ impl MuseGlimmerEngine {
             )?;
         }
 
-        // 3. LM Head (Q8_0) + output_multiplier + tanh softcap + GPU Argmax
+        // 3. LM Head (Q8_0 or Puli Q4_1+FWHT) + output_multiplier + tanh softcap + GPU Argmax
         if include_lm_head {
-            self.lm_head
-                .run(self.ws.x_norm.as_ptr(), self.ws.logits.as_mut_ptr(), false)?;
+            self.lm_head.run_puli_1(
+                self.ws.x_norm.as_ptr(),
+                self.ws.x_rot.as_mut_ptr(),
+                self.ws.logits.as_mut_ptr(),
+            )?;
             check_cuda(
                 unsafe {
                     mg_logit_softcap(
@@ -2653,20 +3404,13 @@ impl MuseGlimmerEngine {
             }
             pf.d_tokens.copy_from_host(&tok_i32_buf)?;
 
-            // 1. Batch Embedding (Q4_0) + Weightless RMSNorm -> pf.x [B, n_embd]
-            check_cuda(
-                unsafe {
-                    mg_q4_0_embd_norm_batch(
-                        self.embd_q.as_ptr(),
-                        self.embd_s.as_ptr(),
-                        pf.d_tokens.as_ptr(),
-                        pf.x.as_mut_ptr(),
-                        b as i32,
-                        self.n_embd as i32,
-                        self.rms_eps,
-                    )
-                },
-                "mg_pf_embd",
+            // 1. Batch Embedding (Q4_0 or Puli Q4_1+FWHT+in_scale) + Weightless RMSNorm -> pf.x [B, n_embd]
+            self.embd.lookup_batch(
+                pf.d_tokens.as_ptr(),
+                pf.x.as_mut_ptr(),
+                b,
+                self.n_embd,
+                self.rms_eps,
             )?;
 
             // Layer 0 input_layernorm -> pf.x_norm [B, n_embd]
@@ -2684,46 +3428,60 @@ impl MuseGlimmerEngine {
                 "mg_pf_norm0",
             )?;
 
+            let qkvg_stride = q_dim * 2 + kv_dim * 2;
+
             // 2. 52 Decoder Layers (Chunked HGEMM + Batch Causal Sliding/Full Attention)
             for il in 0..self.n_layer {
                 let layer = &self.layers[il];
 
                 // 2a. QKV + Gate
-                if layer.wqkv_gate.hadamard {
-                    check_cuda(
-                        unsafe {
-                            mg_fwht512_to_f16_batch(
-                                pf.x_norm.as_ptr(),
-                                signs512,
-                                pf.x_f16.as_mut_ptr(),
-                                b as i32,
-                                self.n_embd as i32,
-                            )
-                        },
-                        "mg_pf_qkv_fwht",
-                    )?;
+                if let Some(ref p) = layer.puli {
+                    p.wq.run_puli_prefill(pf.x_norm.as_ptr(), pf.x_f16.as_mut_ptr(), pf.w_f16_tmp.as_mut_ptr(), pf.y_f16_tmp.as_mut_ptr(), pf.attn_out.as_mut_ptr(), b, pf.max_tile_m, false)?;
+                    check_cuda(unsafe { puli_pack_strided_f32(pf.attn_out.as_ptr(), pf.qkvg.as_mut_ptr(), b as i32, q_dim as i32, 0, qkvg_stride as i32) }, "puli_pf_pack_q")?;
+                    p.wk.run_puli_prefill(pf.x_norm.as_ptr(), pf.x_f16.as_mut_ptr(), pf.w_f16_tmp.as_mut_ptr(), pf.y_f16_tmp.as_mut_ptr(), pf.attn_out.as_mut_ptr(), b, pf.max_tile_m, false)?;
+                    check_cuda(unsafe { puli_pack_strided_f32(pf.attn_out.as_ptr(), pf.qkvg.as_mut_ptr(), b as i32, kv_dim as i32, q_dim as i32, qkvg_stride as i32) }, "puli_pf_pack_k")?;
+                    p.wv.run_puli_prefill(pf.x_norm.as_ptr(), pf.x_f16.as_mut_ptr(), pf.w_f16_tmp.as_mut_ptr(), pf.y_f16_tmp.as_mut_ptr(), pf.attn_out.as_mut_ptr(), b, pf.max_tile_m, false)?;
+                    check_cuda(unsafe { puli_pack_strided_f32(pf.attn_out.as_ptr(), pf.qkvg.as_mut_ptr(), b as i32, kv_dim as i32, (q_dim + kv_dim) as i32, qkvg_stride as i32) }, "puli_pf_pack_v")?;
+                    p.wgate.run_puli_prefill(pf.x_norm.as_ptr(), pf.x_f16.as_mut_ptr(), pf.w_f16_tmp.as_mut_ptr(), pf.y_f16_tmp.as_mut_ptr(), pf.attn_out.as_mut_ptr(), b, pf.max_tile_m, false)?;
+                    check_cuda(unsafe { puli_pack_strided_f32(pf.attn_out.as_ptr(), pf.qkvg.as_mut_ptr(), b as i32, q_dim as i32, (q_dim + 2 * kv_dim) as i32, qkvg_stride as i32) }, "puli_pf_pack_g")?;
                 } else {
-                    check_cuda(
-                        unsafe {
-                            prefill_f32_to_f16_batch(
-                                pf.x_norm.as_ptr(),
-                                pf.x_f16.as_mut_ptr(),
-                                b as i32,
-                                self.n_embd as i32,
-                            )
-                        },
-                        "mg_pf_qkv_f16",
+                    let wqkv_gate = layer.wqkv_gate.as_ref().unwrap();
+                    if wqkv_gate.hadamard {
+                        check_cuda(
+                            unsafe {
+                                mg_fwht512_to_f16_batch(
+                                    pf.x_norm.as_ptr(),
+                                    signs512,
+                                    pf.x_f16.as_mut_ptr(),
+                                    b as i32,
+                                    self.n_embd as i32,
+                                )
+                            },
+                            "mg_pf_qkv_fwht",
+                        )?;
+                    } else {
+                        check_cuda(
+                            unsafe {
+                                prefill_f32_to_f16_batch(
+                                    pf.x_norm.as_ptr(),
+                                    pf.x_f16.as_mut_ptr(),
+                                    b as i32,
+                                    self.n_embd as i32,
+                                )
+                            },
+                            "mg_pf_qkv_f16",
+                        )?;
+                    }
+                    wqkv_gate.run_batch_gemm(
+                        pf.x_f16.as_ptr(),
+                        pf.qkvg.as_mut_ptr(),
+                        pf.w_f16_tmp.as_mut_ptr(),
+                        pf.y_f16_tmp.as_mut_ptr(),
+                        b,
+                        pf.max_tile_m,
+                        false,
                     )?;
                 }
-                layer.wqkv_gate.run_batch_gemm(
-                    pf.x_f16.as_ptr(),
-                    pf.qkvg.as_mut_ptr(),
-                    pf.w_f16_tmp.as_mut_ptr(),
-                    pf.y_f16_tmp.as_mut_ptr(),
-                    b,
-                    pf.max_tile_m,
-                    false,
-                )?;
 
                 // 2b. QK-Norm + Sliding-Only RoPE + KV Cache write
                 check_cuda(
@@ -2769,41 +3527,54 @@ impl MuseGlimmerEngine {
                 )?;
 
                 // 2d. Output Projection (wo)
-                if layer.wo.hadamard {
-                    check_cuda(
-                        unsafe {
-                            mg_fwht512_to_f16_batch(
-                                pf.attn_out.as_ptr(),
-                                signs512,
-                                pf.x_f16.as_mut_ptr(),
-                                b as i32,
-                                q_dim as i32,
-                            )
-                        },
-                        "mg_pf_wo_fwht",
+                if layer.wo.in_scale.is_some() {
+                    layer.wo.run_puli_prefill(
+                        pf.attn_out.as_ptr(),
+                        pf.x_f16.as_mut_ptr(),
+                        pf.w_f16_tmp.as_mut_ptr(),
+                        pf.y_f16_tmp.as_mut_ptr(),
+                        pf.proj_out.as_mut_ptr(),
+                        b,
+                        pf.max_tile_m,
+                        false,
                     )?;
                 } else {
-                    check_cuda(
-                        unsafe {
-                            prefill_f32_to_f16_batch(
-                                pf.attn_out.as_ptr(),
-                                pf.x_f16.as_mut_ptr(),
-                                b as i32,
-                                q_dim as i32,
-                            )
-                        },
-                        "mg_pf_wo_f16",
+                    if layer.wo.hadamard {
+                        check_cuda(
+                            unsafe {
+                                mg_fwht512_to_f16_batch(
+                                    pf.attn_out.as_ptr(),
+                                    signs512,
+                                    pf.x_f16.as_mut_ptr(),
+                                    b as i32,
+                                    q_dim as i32,
+                                )
+                            },
+                            "mg_pf_wo_fwht",
+                        )?;
+                    } else {
+                        check_cuda(
+                            unsafe {
+                                prefill_f32_to_f16_batch(
+                                    pf.attn_out.as_ptr(),
+                                    pf.x_f16.as_mut_ptr(),
+                                    b as i32,
+                                    q_dim as i32,
+                                )
+                            },
+                            "mg_pf_wo_f16",
+                        )?;
+                    }
+                    layer.wo.run_batch_gemm(
+                        pf.x_f16.as_ptr(),
+                        pf.proj_out.as_mut_ptr(),
+                        pf.w_f16_tmp.as_mut_ptr(),
+                        pf.y_f16_tmp.as_mut_ptr(),
+                        b,
+                        pf.max_tile_m,
+                        false,
                     )?;
                 }
-                layer.wo.run_batch_gemm(
-                    pf.x_f16.as_ptr(),
-                    pf.proj_out.as_mut_ptr(),
-                    pf.w_f16_tmp.as_mut_ptr(),
-                    pf.y_f16_tmp.as_mut_ptr(),
-                    b,
-                    pf.max_tile_m,
-                    false,
-                )?;
 
                 // 2e. Sandwich Norm: x += post_attn_norm(proj_out) -> pre_ff_norm
                 check_cuda(
@@ -2824,68 +3595,99 @@ impl MuseGlimmerEngine {
                     "mg_pf_post_attn",
                 )?;
 
-                // 2f. MLP Gate + Up
-                if layer.ffn_gate_up.hadamard {
+                // 2f..2h. MLP Gate + Up + SwiGLU + Down
+                if let Some(ref p) = layer.puli {
+                    let gate_ptr = pf.ffn_gate_up.as_mut_ptr();
+                    let up_ptr = unsafe { gate_ptr.add(b * self.n_ff) };
+                    p.ffn_gate.run_puli_prefill(pf.x_norm.as_ptr(), pf.x_f16.as_mut_ptr(), pf.w_f16_tmp.as_mut_ptr(), pf.y_f16_tmp.as_mut_ptr(), gate_ptr, b, pf.max_tile_m, false)?;
+                    p.ffn_up.run_puli_prefill(pf.x_norm.as_ptr(), pf.x_f16.as_mut_ptr(), pf.w_f16_tmp.as_mut_ptr(), pf.y_f16_tmp.as_mut_ptr(), up_ptr, b, pf.max_tile_m, false)?;
+                    let down_sc = layer.ffn_down.in_scale.as_ref().map_or(ptr::null(), |s| s.as_ptr());
                     check_cuda(
                         unsafe {
-                            mg_fwht512_to_f16_batch(
-                                pf.x_norm.as_ptr(),
+                            puli_swiglu_scale_fwht512_to_f16_batch(
+                                gate_ptr,
+                                up_ptr,
+                                down_sc,
+                                pf.x_f16.as_mut_ptr(),
+                                b as i32,
+                                self.n_ff as i32,
+                            )
+                        },
+                        "puli_pf_swiglu",
+                    )?;
+                    layer.ffn_down.run_batch_gemm(
+                        pf.x_f16.as_ptr(),
+                        pf.proj_out.as_mut_ptr(),
+                        pf.w_f16_tmp.as_mut_ptr(),
+                        pf.y_f16_tmp.as_mut_ptr(),
+                        b,
+                        pf.max_tile_m,
+                        fp32_down,
+                    )?;
+                } else {
+                    let ffn_gate_up = layer.ffn_gate_up.as_ref().unwrap();
+                    if ffn_gate_up.hadamard {
+                        check_cuda(
+                            unsafe {
+                                mg_fwht512_to_f16_batch(
+                                    pf.x_norm.as_ptr(),
+                                    signs512,
+                                    pf.x_f16.as_mut_ptr(),
+                                    b as i32,
+                                    self.n_embd as i32,
+                                )
+                            },
+                            "mg_pf_ffn_fwht",
+                        )?;
+                    } else {
+                        check_cuda(
+                            unsafe {
+                                prefill_f32_to_f16_batch(
+                                    pf.x_norm.as_ptr(),
+                                    pf.x_f16.as_mut_ptr(),
+                                    b as i32,
+                                    self.n_embd as i32,
+                                )
+                            },
+                            "mg_pf_ffn_f16",
+                        )?;
+                    }
+                    ffn_gate_up.run_batch_gemm(
+                        pf.x_f16.as_ptr(),
+                        pf.ffn_gate_up.as_mut_ptr(),
+                        pf.w_f16_tmp.as_mut_ptr(),
+                        pf.y_f16_tmp.as_mut_ptr(),
+                        b,
+                        pf.max_tile_m,
+                        false,
+                    )?;
+
+                    // 2g. SwiGLU (+ FWHT-512 for ternary layers) -> FP16
+                    check_cuda(
+                        unsafe {
+                            mg_swiglu_to_f16_batch(
+                                pf.ffn_gate_up.as_ptr(),
                                 signs512,
                                 pf.x_f16.as_mut_ptr(),
                                 b as i32,
-                                self.n_embd as i32,
+                                self.n_ff as i32,
+                                if layer.ffn_down.hadamard { 1 } else { 0 },
                             )
                         },
-                        "mg_pf_ffn_fwht",
+                        "mg_pf_swiglu",
                     )?;
-                } else {
-                    check_cuda(
-                        unsafe {
-                            prefill_f32_to_f16_batch(
-                                pf.x_norm.as_ptr(),
-                                pf.x_f16.as_mut_ptr(),
-                                b as i32,
-                                self.n_embd as i32,
-                            )
-                        },
-                        "mg_pf_ffn_f16",
+
+                    // 2h. MLP Down (P100 倍速 FP16 cublasHgemm 18.7 TFLOPS! 必要に応じ MG_PREFILL_FP32_DOWN=1 可)
+                    layer.ffn_down.run_batch_gemm(
+                        pf.x_f16.as_ptr(),
+                        pf.proj_out.as_mut_ptr(),
+                        pf.w_f16_tmp.as_mut_ptr(),
+                        pf.y_f16_tmp.as_mut_ptr(),
+                        b,
+                        pf.max_tile_m,
+                        fp32_down,
                     )?;
                 }
-                layer.ffn_gate_up.run_batch_gemm(
-                    pf.x_f16.as_ptr(),
-                    pf.ffn_gate_up.as_mut_ptr(),
-                    pf.w_f16_tmp.as_mut_ptr(),
-                    pf.y_f16_tmp.as_mut_ptr(),
-                    b,
-                    pf.max_tile_m,
-                    false,
-                )?;
-
-                // 2g. SwiGLU (+ FWHT-512 for ternary layers) -> FP16
-                check_cuda(
-                    unsafe {
-                        mg_swiglu_to_f16_batch(
-                            pf.ffn_gate_up.as_ptr(),
-                            signs512,
-                            pf.x_f16.as_mut_ptr(),
-                            b as i32,
-                            self.n_ff as i32,
-                            if layer.ffn_down.hadamard { 1 } else { 0 },
-                        )
-                    },
-                    "mg_pf_swiglu",
-                )?;
-
-                // 2h. MLP Down (P100 倍速 FP16 cublasHgemm 18.7 TFLOPS! 必要に応じ MG_PREFILL_FP32_DOWN=1 可)
-                layer.ffn_down.run_batch_gemm(
-                    pf.x_f16.as_ptr(),
-                    pf.proj_out.as_mut_ptr(),
-                    pf.w_f16_tmp.as_mut_ptr(),
-                    pf.y_f16_tmp.as_mut_ptr(),
-                    b,
-                    pf.max_tile_m,
-                    fp32_down,
-                )?;
 
                 // 2i. Sandwich Norm: x += post_ff_norm(proj_out) -> next input_norm / final plain norm
                 let (next_w, next_is_centered) = if il + 1 < self.n_layer {
@@ -2947,8 +3749,11 @@ impl MuseGlimmerEngine {
             if is_last {
                 // 最終トークンのみ LM Head + softcap + argmax
                 let last_x_norm = unsafe { pf.x_norm.as_ptr().add((b - 1) * self.n_embd) };
-                self.lm_head
-                    .run(last_x_norm, self.ws.logits.as_mut_ptr(), false)?;
+                self.lm_head.run_puli_1(
+                    last_x_norm,
+                    self.ws.x_rot.as_mut_ptr(),
+                    self.ws.logits.as_mut_ptr(),
+                )?;
                 check_cuda(
                     unsafe {
                         mg_logit_softcap(
