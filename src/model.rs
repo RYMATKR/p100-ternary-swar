@@ -221,6 +221,13 @@ struct EagleHead {
     d_prob: DeviceBuffer<f32>,
 }
 
+/// Qwen3.5 48層 GDN 状態 (conv_state + ssm_state) のホスト RAM チェックポイント (~80 MiB, 追加 VRAM 0 MiB)
+pub struct Qwen35GdnCheckpoint {
+    pub tokens: Vec<u32>,
+    conv_states: Vec<Vec<f32>>,
+    ssm_states: Vec<Vec<u16>>,
+}
+
 pub struct Qwen35Engine {
     pub n_layer: usize,
     pub n_embd: usize,
@@ -1111,6 +1118,43 @@ impl Qwen35Engine {
             }
         }
         cuda_sync()
+    }
+
+    /// 現在の 48層 GDN 状態 (conv_state, ssm_state) をホスト RAM へチェックポイント保存 (~80 MiB, VRAM 0 MiB)
+    pub fn save_gdn_checkpoint(&self, tokens: &[u32]) -> Result<Qwen35GdnCheckpoint, String> {
+        let mut conv_states = Vec::new();
+        let mut ssm_states = Vec::new();
+        for layer in &self.layers {
+            if let AttnLayer::Gdn { conv_state, ssm_state, .. } = &layer.attn {
+                let mut hc = vec![0.0f32; conv_state.len()];
+                let mut hs = vec![0u16; ssm_state.len()];
+                conv_state.copy_to_host(&mut hc)?;
+                ssm_state.copy_to_host(&mut hs)?;
+                conv_states.push(hc);
+                ssm_states.push(hs);
+            }
+        }
+        Ok(Qwen35GdnCheckpoint {
+            tokens: tokens.to_vec(),
+            conv_states,
+            ssm_states,
+        })
+    }
+
+    /// ホスト RAM の GDN チェックポイントを GPU へ高速復元 (~7 ms)
+    pub fn restore_gdn_checkpoint(&mut self, ckpt: &Qwen35GdnCheckpoint) -> Result<(), String> {
+        let mut gi = 0usize;
+        for layer in &mut self.layers {
+            if let AttnLayer::Gdn { conv_state, ssm_state, .. } = &mut layer.attn {
+                if gi >= ckpt.conv_states.len() {
+                    return Err("gdn checkpoint layer count mismatch".to_string());
+                }
+                conv_state.copy_from_host(&ckpt.conv_states[gi])?;
+                ssm_state.copy_from_host(&ckpt.ssm_states[gi])?;
+                gi += 1;
+            }
+        }
+        Ok(())
     }
 
     /// EAGLE PyTorch 学習用の凍結ベース重みを GPU 高速展開してエクスポート (約 2 秒!):

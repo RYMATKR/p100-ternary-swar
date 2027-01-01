@@ -96,7 +96,7 @@ dependencies = [
 
 [[package]]
 name = "p100-ternary-swar"
-version = "0.2.0"
+version = "0.2.3"
 dependencies = [
  "half",
  "memmap2",

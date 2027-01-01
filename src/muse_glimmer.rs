@@ -1911,6 +1911,17 @@ struct MgWorkspace {
     argmax_idx: DeviceBuffer<i32>, // [1]
 }
 
+/// SWA 39層 + DFlash-2 5層リングバッファのホスト RAM スナップショット (追加 VRAM 0 MiB!)
+/// Full-Attention 13層の線形 KV (0..tokens.len()) が GPU 上に無傷で残っている限り、
+/// SWA + DFlash-2 のみ ~10ms で H2D 復元することで任意のチェックポイント位置へ 100% ビット厳密に巻き戻せる。
+pub struct MgSwaCheckpoint {
+    pub tokens: Vec<u32>,
+    swa_k: Vec<Vec<u16>>,
+    swa_v: Vec<Vec<u16>>,
+    df2_k: Vec<Vec<u16>>,
+    df2_v: Vec<Vec<u16>>,
+}
+
 /// Meta Muse-Glimmer-1.5-30B 専用 Tesla P100 単機推論エンジン (RAM 退避ゼロ・全重み VRAM 常駐)
 pub struct MuseGlimmerEngine {
     pub n_layer: usize,
@@ -3979,6 +3990,79 @@ impl MuseGlimmerEngine {
 
     pub fn reset_cache(&mut self) -> Result<(), String> {
         // KV キャッシュは pos に応じて上書き参照されるため、pos=0 から再開始するだけで安全にリセット可能
+        Ok(())
+    }
+
+    /// ターゲット SWA と DFlash-2 SWA のうち安全側の有効窓幅を返す
+    pub fn effective_swa_window(&self) -> usize {
+        let mut w = self.sliding_window;
+        if let Some(ref df) = self.dflash2 {
+            w = w.min(df.sliding_window);
+        }
+        w
+    }
+
+    /// 現時点の SWA 39層 + DFlash-2 5層リングバッファをホスト RAM へスナップショット保存 (~118 MiB, 追加 VRAM 0 MiB)
+    pub fn save_swa_checkpoint(&self, tokens: &[u32]) -> Result<MgSwaCheckpoint, String> {
+        let mut swa_k = Vec::new();
+        let mut swa_v = Vec::new();
+        for layer in &self.layers {
+            if !layer.is_full {
+                if let MgKvCache::F16 { k, v } = &layer.kv_cache {
+                    let mut hk = vec![0u16; k.len()];
+                    let mut hv = vec![0u16; v.len()];
+                    k.copy_to_host(&mut hk)?;
+                    v.copy_to_host(&mut hv)?;
+                    swa_k.push(hk);
+                    swa_v.push(hv);
+                }
+            }
+        }
+        let mut df2_k = Vec::new();
+        let mut df2_v = Vec::new();
+        if let Some(ref df) = self.dflash2 {
+            for layer in &df.layers {
+                let mut hk = vec![0u16; layer.k_cache.len()];
+                let mut hv = vec![0u16; layer.v_cache.len()];
+                layer.k_cache.copy_to_host(&mut hk)?;
+                layer.v_cache.copy_to_host(&mut hv)?;
+                df2_k.push(hk);
+                df2_v.push(hv);
+            }
+        }
+        Ok(MgSwaCheckpoint {
+            tokens: tokens.to_vec(),
+            swa_k,
+            swa_v,
+            df2_k,
+            df2_v,
+        })
+    }
+
+    /// ホスト RAM の SWA + DFlash-2 チェックポイントを GPU へ高速復元 (~10 ms)
+    pub fn restore_swa_checkpoint(&mut self, ckpt: &MgSwaCheckpoint) -> Result<(), String> {
+        let mut si = 0usize;
+        for layer in &mut self.layers {
+            if !layer.is_full {
+                if let MgKvCache::F16 { k, v } = &mut layer.kv_cache {
+                    if si >= ckpt.swa_k.len() {
+                        return Err("swa checkpoint layer count mismatch".to_string());
+                    }
+                    k.copy_from_host(&ckpt.swa_k[si])?;
+                    v.copy_from_host(&ckpt.swa_v[si])?;
+                    si += 1;
+                }
+            }
+        }
+        if let Some(ref mut df) = self.dflash2 {
+            if ckpt.df2_k.len() != df.layers.len() {
+                return Err("dflash2 checkpoint layer count mismatch".to_string());
+            }
+            for (li, layer) in df.layers.iter_mut().enumerate() {
+                layer.k_cache.copy_from_host(&ckpt.df2_k[li])?;
+                layer.v_cache.copy_from_host(&ckpt.df2_v[li])?;
+            }
+        }
         Ok(())
     }
 }

@@ -1,8 +1,8 @@
 use p100_ternary_swar::constrained::{JsonConstraintFsm, VocabByteTable};
 use p100_ternary_swar::ffi::get_device_info;
 use p100_ternary_swar::gguf::GgufFile;
-use p100_ternary_swar::model::Qwen35Engine;
-use p100_ternary_swar::muse_glimmer::MuseGlimmerEngine;
+use p100_ternary_swar::model::{Qwen35Engine, Qwen35GdnCheckpoint};
+use p100_ternary_swar::muse_glimmer::{MgSwaCheckpoint, MuseGlimmerEngine};
 use p100_ternary_swar::openai_api::{
     serve_listener, ApiServerConfig, BackendGenStats, ChatTemplateKind, GenerationRequest,
     InferenceBackend, SharedApiApp, ThinkMode, Utf8StreamBuf,
@@ -88,6 +88,51 @@ fn lookup_draft(hist: &[u32], max_draft: usize) -> Vec<u32> {
     Vec::new()
 }
 
+const MAX_PREFIX_CHECKPOINTS: usize = 4;
+
+fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count()
+}
+
+/// 最初のシステムプロンプト／ツール定義セクション末尾を自動検出する。
+/// (例: Muse Glimmer は最初の `<|eot|>` / `<|eom|>` 直後、Qwen3.5 は最初の `<|im_end|>` 直後)
+fn find_system_prefix_boundary(prompt: &[u32], boundary_ids: &[u32]) -> Option<usize> {
+    if prompt.len() < 96 || boundary_ids.is_empty() {
+        return None;
+    }
+    for (i, &tid) in prompt.iter().enumerate() {
+        if i >= 48 && boundary_ids.contains(&tid) {
+            let end = i + 1;
+            if end + 16 < prompt.len() {
+                return Some(end);
+            }
+            break;
+        }
+    }
+    None
+}
+
+fn push_lru_checkpoint<T>(
+    list: &mut Vec<T>,
+    get_tokens: impl Fn(&T) -> &[u32],
+    ckpt: T,
+    max_slots: usize,
+) {
+    let new_toks = get_tokens(&ckpt).to_vec();
+    if let Some(pos) = list.iter().position(|c| get_tokens(c) == new_toks.as_slice()) {
+        list.remove(pos);
+    }
+    list.push(ckpt);
+    while list.len() > max_slots {
+        // 先頭(最小長=システムプロンプト境界であることが多い)を極力残し、2番目に古い要素を退避
+        if list.len() >= 2 && get_tokens(&list[0]).len() < get_tokens(&list[1]).len() {
+            list.remove(1);
+        } else {
+            list.remove(0);
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tesla P100 実機バックエンド（Qwen35Engine + Prefix KV/GDN キャッシュ + サンプリング）
 // ---------------------------------------------------------------------------
@@ -99,6 +144,8 @@ struct Qwen35Backend {
     cfg: ApiServerConfig,
     /// 現在 GPU の 48層 GDN 状態 + 16層 KV キャッシュに厳密に格納されているトークン列
     cached_tokens: Vec<u32>,
+    /// ホスト RAM 上の GDN チェックポイント (最大 4 スロット, VRAM 0 MiB)
+    gdn_checkpoints: Vec<Qwen35GdnCheckpoint>,
     /// `cached_tokens` 末尾からモデルが既に予測済みの次トークン（greedy 時）
     last_next_tok: Option<u32>,
     /// temperature > 0 サンプリング用の再利用可能ホスト logits バッファ
@@ -217,30 +264,12 @@ impl InferenceBackend for Qwen35Backend {
         let mut constraint_active = fsm_opt.is_some() && !req.enable_thinking;
         let mut think_tail = String::new();
 
-        // 1. マルチターン Prefix KV + 48層 GDN キャッシュ再利用判定
+        // 1. マルチターン Prefix KV + 48層 GDN キャッシュ再利用判定 (前方延長 + チェックポイント復元!)
         let t_prefill = Instant::now();
         let cached_prefix_len: usize;
         let mut next_tok: u32;
 
-        if !self.cached_tokens.is_empty()
-            && prompt_tokens.len() > self.cached_tokens.len()
-            && prompt_tokens.starts_with(&self.cached_tokens)
-        {
-            let start = self.cached_tokens.len();
-            let diff = &prompt_tokens[start..];
-            cached_prefix_len = start;
-            let greedy = self.engine.forward_prefill(diff, start)?;
-            self.cached_tokens.extend_from_slice(diff);
-            self.last_next_tok = Some(greedy);
-            next_tok = self.sample_if_needed(
-                greedy,
-                req,
-                &mut rng,
-                fsm_opt.as_ref(),
-                constraint_active,
-                &stop_ids,
-            )?;
-        } else if is_greedy
+        if is_greedy
             && fsm_opt.is_none()
             && !self.cached_tokens.is_empty()
             && prompt_tokens.as_slice() == self.cached_tokens.as_slice()
@@ -249,13 +278,97 @@ impl InferenceBackend for Qwen35Backend {
             cached_prefix_len = prompt_tokens.len();
             next_tok = self.last_next_tok.unwrap();
         } else {
-            cached_prefix_len = 0;
-            self.engine.reset_ssm_state()?;
-            self.cached_tokens.clear();
-            self.last_next_tok = None;
-            let greedy = self.engine.forward_prefill(prompt_tokens, 0)?;
-            self.cached_tokens.extend_from_slice(prompt_tokens);
+            let live_extend = if !self.cached_tokens.is_empty()
+                && prompt_tokens.len() > self.cached_tokens.len()
+                && prompt_tokens.starts_with(&self.cached_tokens)
+            {
+                self.cached_tokens.len()
+            } else {
+                0
+            };
+
+            let best_ckpt_idx = self
+                .gdn_checkpoints
+                .iter()
+                .enumerate()
+                .filter(|(_, cp)| {
+                    !cp.tokens.is_empty()
+                        && cp.tokens.len() < prompt_tokens.len()
+                        && self.cached_tokens.starts_with(&cp.tokens)
+                        && prompt_tokens.starts_with(&cp.tokens)
+                })
+                .max_by_key(|(_, cp)| cp.tokens.len())
+                .map(|(i, _)| i);
+            let best_ckpt_len = best_ckpt_idx
+                .map(|i| self.gdn_checkpoints[i].tokens.len())
+                .unwrap_or(0);
+
+            let start = if live_extend >= best_ckpt_len && live_extend > 0 {
+                live_extend
+            } else if let Some(ci) = best_ckpt_idx {
+                let ckpt_len = self.gdn_checkpoints[ci].tokens.len();
+                self.engine.restore_gdn_checkpoint(&self.gdn_checkpoints[ci])?;
+                self.cached_tokens.truncate(ckpt_len);
+                ckpt_len
+            } else {
+                self.engine.reset_ssm_state()?;
+                self.cached_tokens.clear();
+                self.gdn_checkpoints.clear();
+                self.last_next_tok = None;
+                0
+            };
+
+            cached_prefix_len = start;
+            let mut cur_start = start;
+            let sys_boundaries: Vec<u32> = im_end_id.into_iter().collect();
+            if let Some(sys_end) = find_system_prefix_boundary(prompt_tokens, &sys_boundaries) {
+                let has_sys = self
+                    .gdn_checkpoints
+                    .iter()
+                    .any(|c| c.tokens.as_slice() == &prompt_tokens[..sys_end]);
+                if cur_start < sys_end && !has_sys {
+                    let _ = self
+                        .engine
+                        .forward_prefill(&prompt_tokens[cur_start..sys_end], cur_start)?;
+                    self.cached_tokens
+                        .extend_from_slice(&prompt_tokens[cur_start..sys_end]);
+                    if let Ok(cp) = self.engine.save_gdn_checkpoint(&self.cached_tokens) {
+                        push_lru_checkpoint(
+                            &mut self.gdn_checkpoints,
+                            |c| &c.tokens,
+                            cp,
+                            MAX_PREFIX_CHECKPOINTS,
+                        );
+                    }
+                    cur_start = sys_end;
+                }
+            }
+
+            let diff = &prompt_tokens[cur_start..];
+            let greedy = self.engine.forward_prefill(diff, cur_start)?;
+            self.cached_tokens.extend_from_slice(diff);
             self.last_next_tok = Some(greedy);
+
+            // プロンプト末尾 (思考/回答生成直前) をチェックポイント保存:
+            // 次ターンで思考が削られても全過去履歴をスキップ可能!
+            if self.cached_tokens.len() >= 64
+                && !self
+                    .gdn_checkpoints
+                    .iter()
+                    .any(|c| c.tokens.as_slice() == self.cached_tokens.as_slice())
+            {
+                if let Ok(cp) = self.engine.save_gdn_checkpoint(&self.cached_tokens) {
+                    push_lru_checkpoint(
+                        &mut self.gdn_checkpoints,
+                        |c| &c.tokens,
+                        cp,
+                        MAX_PREFIX_CHECKPOINTS,
+                    );
+                }
+            }
+            self.gdn_checkpoints
+                .retain(|c| self.cached_tokens.starts_with(&c.tokens));
+
             next_tok = self.sample_if_needed(
                 greedy,
                 req,
@@ -474,6 +587,8 @@ struct MuseGlimmerBackend {
     dflash_block: usize,
     dflash_verify: usize,
     cached_tokens: Vec<u32>,
+    /// ホスト RAM 上の SWA 39層 + DFlash-2 5層 チェックポイント (最大 4 スロット, VRAM 0 MiB)
+    swa_checkpoints: Vec<MgSwaCheckpoint>,
     last_next_tok: Option<u32>,
     logits_buf: Vec<f32>,
 }
@@ -515,6 +630,38 @@ impl MuseGlimmerBackend {
             Ok(rng.sample(&self.logits_buf, &req.sampling))
         }
     }
+
+    /// 思考→本文への強制遷移トークン列を KV キャッシュ & DFlash-2 Context KV へ安全に同期注入する
+    fn feed_transition_tokens(&mut self, feed_seq: &[u32], start_pos: usize) -> Result<u32, String> {
+        if self.engine.has_dflash2() {
+            let mut cur_pos = start_pos;
+            let mut last_pred = 0u32;
+            for chunk in feed_seq.chunks(16) {
+                let preds = self.engine.forward_verify_batch(chunk, cur_pos)?;
+                self.engine
+                    .dflash2_commit_verified_context(chunk.len(), cur_pos)?;
+                last_pred = *preds.last().unwrap();
+                cur_pos += chunk.len();
+            }
+            Ok(last_pred)
+        } else {
+            self.engine.forward_prefill(feed_seq, start_pos)
+        }
+    }
+}
+
+/// 思考予算到達後のソフト境界待ちで「自然な文末・改行」とみなすトークン判定
+fn is_soft_think_boundary(tokenizer: &BpeTokenizer, tid: u32) -> bool {
+    let bytes = tokenizer.decode_token_bytes(tid);
+    let s = String::from_utf8_lossy(&bytes);
+    s.contains('\n')
+        || s.contains('.')
+        || s.contains('。')
+        || s.contains('!')
+        || s.contains('?')
+        || s.contains('！')
+        || s.contains('？')
+        || s.contains(';')
 }
 
 impl InferenceBackend for MuseGlimmerBackend {
@@ -574,29 +721,12 @@ impl InferenceBackend for MuseGlimmerBackend {
             .map(JsonConstraintFsm::from_constraint);
         let mut constraint_active = fsm_opt.is_some() && !req.enable_thinking;
 
+        // 1. マルチターン Prefix Cache (前方延長 + SWA 未周回ゼロコピー LCP + ホスト RAM チェックポイント復元)
         let t_prefill = Instant::now();
         let cached_prefix_len: usize;
         let mut next_tok: u32;
 
-        if !self.cached_tokens.is_empty()
-            && prompt_tokens.len() > self.cached_tokens.len()
-            && prompt_tokens.starts_with(&self.cached_tokens)
-        {
-            let start = self.cached_tokens.len();
-            let diff = &prompt_tokens[start..];
-            cached_prefix_len = start;
-            let greedy = self.engine.forward_prefill(diff, start)?;
-            self.cached_tokens.extend_from_slice(diff);
-            self.last_next_tok = Some(greedy);
-            next_tok = self.sample_if_needed(
-                greedy,
-                req,
-                &mut rng,
-                fsm_opt.as_ref(),
-                constraint_active,
-                &stop_ids,
-            )?;
-        } else if is_greedy
+        if is_greedy
             && fsm_opt.is_none()
             && !self.cached_tokens.is_empty()
             && prompt_tokens.as_slice() == self.cached_tokens.as_slice()
@@ -605,13 +735,121 @@ impl InferenceBackend for MuseGlimmerBackend {
             cached_prefix_len = prompt_tokens.len();
             next_tok = self.last_next_tok.unwrap();
         } else {
-            cached_prefix_len = 0;
-            self.engine.reset_cache()?;
-            self.cached_tokens.clear();
-            self.last_next_tok = None;
-            let greedy = self.engine.forward_prefill(prompt_tokens, 0)?;
-            self.cached_tokens.extend_from_slice(prompt_tokens);
+            let swa_w = self.engine.effective_swa_window();
+            let live_lcp = common_prefix_len(&self.cached_tokens, prompt_tokens);
+
+            // 候補 A (ゼロコピー・ライブ GPU 状態のまま引き継ぎ):
+            //  - 前方延長 (live_lcp == cached_len < prompt_len)
+            //  - SWA リング未周回 (cached_len <= swa_w) なら任意の共通プレフィックスへ無傷巻き戻し可能!
+            let live_reuse = if !self.cached_tokens.is_empty()
+                && live_lcp == self.cached_tokens.len()
+                && live_lcp < prompt_tokens.len()
+            {
+                live_lcp
+            } else if !self.cached_tokens.is_empty()
+                && live_lcp > 0
+                && self.cached_tokens.len() <= swa_w
+            {
+                live_lcp.min(prompt_tokens.len() - 1)
+            } else {
+                0
+            };
+
+            // 候補 B (ホスト RAM SWA+DFlash2 チェックポイント復元):
+            // Full-Attention 13層の線形 KV (0..cp.len) が GPU 上で無傷な範囲で最長一致を選択!
+            let best_ckpt_idx = self
+                .swa_checkpoints
+                .iter()
+                .enumerate()
+                .filter(|(_, cp)| {
+                    !cp.tokens.is_empty()
+                        && cp.tokens.len() < prompt_tokens.len()
+                        && self.cached_tokens.starts_with(&cp.tokens)
+                        && prompt_tokens.starts_with(&cp.tokens)
+                })
+                .max_by_key(|(_, cp)| cp.tokens.len())
+                .map(|(i, _)| i);
+            let best_ckpt_len = best_ckpt_idx
+                .map(|i| self.swa_checkpoints[i].tokens.len())
+                .unwrap_or(0);
+
+            let start = if live_reuse >= best_ckpt_len && live_reuse > 0 {
+                self.cached_tokens.truncate(live_reuse);
+                live_reuse
+            } else if let Some(ci) = best_ckpt_idx {
+                let ckpt_len = self.swa_checkpoints[ci].tokens.len();
+                self.engine.restore_swa_checkpoint(&self.swa_checkpoints[ci])?;
+                self.cached_tokens.truncate(ckpt_len);
+                ckpt_len
+            } else {
+                self.engine.reset_cache()?;
+                self.cached_tokens.clear();
+                self.swa_checkpoints.clear();
+                self.last_next_tok = None;
+                0
+            };
+
+            cached_prefix_len = start;
+            let mut cur_start = start;
+
+            // システムプロンプト／ツール定義末尾を自動チェックポイント化 (複数エージェント分岐でもヒット!)
+            let mut sys_boundaries = Vec::new();
+            if let Some(id) = eot_id {
+                sys_boundaries.push(id);
+            }
+            if let Some(id) = eom_id {
+                if !sys_boundaries.contains(&id) {
+                    sys_boundaries.push(id);
+                }
+            }
+            if let Some(sys_end) = find_system_prefix_boundary(prompt_tokens, &sys_boundaries) {
+                let has_sys = self
+                    .swa_checkpoints
+                    .iter()
+                    .any(|c| c.tokens.as_slice() == &prompt_tokens[..sys_end]);
+                if cur_start < sys_end && !has_sys {
+                    let _ = self
+                        .engine
+                        .forward_prefill(&prompt_tokens[cur_start..sys_end], cur_start)?;
+                    self.cached_tokens
+                        .extend_from_slice(&prompt_tokens[cur_start..sys_end]);
+                    if let Ok(cp) = self.engine.save_swa_checkpoint(&self.cached_tokens) {
+                        push_lru_checkpoint(
+                            &mut self.swa_checkpoints,
+                            |c| &c.tokens,
+                            cp,
+                            MAX_PREFIX_CHECKPOINTS,
+                        );
+                    }
+                    cur_start = sys_end;
+                }
+            }
+
+            let diff = &prompt_tokens[cur_start..];
+            let greedy = self.engine.forward_prefill(diff, cur_start)?;
+            self.cached_tokens.extend_from_slice(diff);
             self.last_next_tok = Some(greedy);
+
+            // プロンプト末尾 (思考/回答生成直前) をチェックポイント保存:
+            // 思考を 2048 tok 以上生成して SWA リングが周回しても、次ターンで全履歴を 10ms 復元!
+            if self.cached_tokens.len() >= 64
+                && !self
+                    .swa_checkpoints
+                    .iter()
+                    .any(|c| c.tokens.as_slice() == self.cached_tokens.as_slice())
+            {
+                if let Ok(cp) = self.engine.save_swa_checkpoint(&self.cached_tokens) {
+                    push_lru_checkpoint(
+                        &mut self.swa_checkpoints,
+                        |c| &c.tokens,
+                        cp,
+                        MAX_PREFIX_CHECKPOINTS,
+                    );
+                }
+            }
+            self.swa_checkpoints
+                .retain(|c| self.cached_tokens.starts_with(&c.tokens));
+
             next_tok = self.sample_if_needed(
                 greedy,
                 req,
@@ -651,12 +889,13 @@ impl InferenceBackend for MuseGlimmerBackend {
         } else {
             MgThinkPhase::InUser
         };
+        const THINK_SOFT_GRACE: usize = 32;
         let mut think_header_buf = String::new();
         let mut think_tok_count = 0usize;
         let trans_str = if req.has_tools {
-            "<|eom|><|start|>assistant"
+            "\n\nThinking budget reached. I will now proceed directly to the tool call or final answer.<|eom|><|start|>assistant"
         } else {
-            "<|eom|><|start|>assistant to=user<|message|>"
+            "\n\nThinking budget reached. I will now output only the final answer.<|eom|><|start|>assistant to=user<|message|>"
         };
         let trans_toks = if think_budget.is_some() {
             self.tokenizer.encode(trans_str)
@@ -748,23 +987,21 @@ impl InferenceBackend for MuseGlimmerBackend {
                     break;
                 }
 
-                // 思考予算ハード強制切替: 現在の next_tok + 遷移トークン列を一括検証コミットして本文生成へ!
+                // 思考予算ソフト収束クローズ: 予算到達後、最大 +32 tok だけ改行/文末境界を待ってから
+                // 思考締めフレーズ + 遷移トークン列を DFlash-2 Context KV ごと同期注入して本文生成へ!
                 if let Some(budget) = think_budget {
+                    let soft_ready = think_tok_count >= budget + THINK_SOFT_GRACE
+                        || (think_tok_count >= budget
+                            && is_soft_think_boundary(&self.tokenizer, next_tok));
                     if think_phase == MgThinkPhase::InSelf
-                        && think_tok_count >= budget
+                        && soft_ready
                         && !trans_toks.is_empty()
                         && pos + 1 + trans_toks.len() < max_ctx
                     {
                         let mut feed_seq = Vec::with_capacity(1 + trans_toks.len());
                         feed_seq.push(next_tok);
                         feed_seq.extend_from_slice(&trans_toks);
-                        let after_greedy = if feed_seq.len() <= 16 {
-                            let preds = self.engine.forward_verify_batch(&feed_seq, pos)?;
-                            self.engine.dflash2_commit_verified_context(feed_seq.len(), pos)?;
-                            *preds.last().unwrap()
-                        } else {
-                            self.engine.forward_prefill(&feed_seq, pos)?
-                        };
+                        let after_greedy = self.feed_transition_tokens(&feed_seq, pos)?;
                         self.cached_tokens.extend_from_slice(&feed_seq);
                         pos += feed_seq.len();
                         self.last_next_tok = Some(after_greedy);
@@ -933,21 +1170,18 @@ impl InferenceBackend for MuseGlimmerBackend {
                 }
 
                 if let Some(budget) = think_budget {
+                    let soft_ready = think_tok_count >= budget + THINK_SOFT_GRACE
+                        || (think_tok_count >= budget
+                            && is_soft_think_boundary(&self.tokenizer, next_tok));
                     if think_phase == MgThinkPhase::InSelf
-                        && think_tok_count >= budget
+                        && soft_ready
                         && !trans_toks.is_empty()
                         && pos + 1 + trans_toks.len() < max_ctx
                     {
                         let mut feed_seq = Vec::with_capacity(1 + trans_toks.len());
                         feed_seq.push(next_tok);
                         feed_seq.extend_from_slice(&trans_toks);
-                        let after_greedy = if self.engine.has_dflash2() && feed_seq.len() <= 16 {
-                            let preds = self.engine.forward_verify_batch(&feed_seq, pos)?;
-                            self.engine.dflash2_commit_verified_context(feed_seq.len(), pos)?;
-                            *preds.last().unwrap()
-                        } else {
-                            self.engine.forward_prefill(&feed_seq, pos)?
-                        };
+                        let after_greedy = self.feed_transition_tokens(&feed_seq, pos)?;
                         self.cached_tokens.extend_from_slice(&feed_seq);
                         pos += feed_seq.len();
                         self.last_next_tok = Some(after_greedy);
@@ -1241,6 +1475,7 @@ fn main() {
             dflash_block: opts.dflash_block,
             dflash_verify: opts.dflash_verify,
             cached_tokens: Vec::new(),
+            swa_checkpoints: Vec::new(),
             last_next_tok: None,
             logits_buf: Vec::new(),
         };
@@ -1285,6 +1520,7 @@ fn main() {
         vocab_table,
         cfg: opts.api_cfg.clone(),
         cached_tokens: Vec::new(),
+        gdn_checkpoints: Vec::new(),
         last_next_tok: None,
         logits_buf: Vec::new(),
     };

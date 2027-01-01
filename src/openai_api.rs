@@ -328,6 +328,8 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub thinking_budget: Option<usize>,
     #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
     pub response_format: Option<Value>,
     #[serde(default)]
     pub tools: Option<Vec<Value>>,
@@ -1487,10 +1489,83 @@ pub fn format_muse_glimmer_chat_with_budget(
     )
 }
 
+/// OpenAI / LiteLLM 互換 `reasoning_effort` を
+/// `(enable_thinking, default_budget_tokens, reasoning_strength)` へ解決する
+pub fn parse_reasoning_effort(s: &str) -> Option<(bool, Option<usize>, u32)> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "none" | "off" | "disabled" => Some((false, None, 8)),
+        "minimal" => Some((true, Some(512), 64)),
+        "low" => Some((true, Some(2048), 128)),
+        "medium" | "default" => Some((true, Some(4096), 256)),
+        "high" => Some((true, Some(6144), 384)),
+        "xhigh" | "max" => Some((true, Some(8192), 512)),
+        _ => None,
+    }
+}
+
+/// 思考予算 (`max_thinking_tokens`) と任意の上書き強度から Muse Glimmer 1.5 公式の
+/// `Reasoning strength` (8..=512, 既定 256) を適切に算出する
+pub fn muse_glimmer_reasoning_strength(
+    enable_thinking: bool,
+    max_thinking_tokens: Option<usize>,
+    explicit_strength: Option<u32>,
+) -> u32 {
+    if !enable_thinking {
+        return 8;
+    }
+    if let Some(s) = explicit_strength {
+        return s.clamp(16, 512);
+    }
+    match max_thinking_tokens {
+        None | Some(0) => 256,
+        Some(b) if b <= 512 => 64,
+        Some(b) if b <= 1536 => 96,
+        Some(b) if b <= 2560 => 128,
+        Some(b) if b <= 6144 => 256,
+        Some(b) if b <= 8192 => 384,
+        Some(_) => 512,
+    }
+}
+
+/// `max_tokens` に対して本文出力用の予約枠（25%, 最小128〜最大1024 tok）を確保し、
+/// 思考だけで `max_tokens` を使い切って `content=""` になる事故を防ぐ実効思考予算を算出する
+pub fn clamp_thinking_budget_to_max_tokens(
+    configured_budget: Option<usize>,
+    max_tokens: usize,
+) -> Option<usize> {
+    let budget = configured_budget.filter(|&n| n > 0)?;
+    if max_tokens <= 64 {
+        return Some(budget.min(max_tokens / 2).max(16));
+    }
+    let reserve = (max_tokens / 4).clamp(128, 1024).min(max_tokens.saturating_sub(32));
+    let cap = max_tokens.saturating_sub(reserve).max(16);
+    Some(budget.min(cap))
+}
+
 pub fn format_muse_glimmer_chat_full(
     messages: &[ChatMessage],
     enable_thinking: bool,
     max_thinking_tokens: Option<usize>,
+    tools: Option<&[Value]>,
+    tool_choice: Option<&Value>,
+    response_format: Option<&Value>,
+) -> String {
+    format_muse_glimmer_chat_ex(
+        messages,
+        enable_thinking,
+        max_thinking_tokens,
+        None,
+        tools,
+        tool_choice,
+        response_format,
+    )
+}
+
+pub fn format_muse_glimmer_chat_ex(
+    messages: &[ChatMessage],
+    enable_thinking: bool,
+    max_thinking_tokens: Option<usize>,
+    reasoning_strength_override: Option<u32>,
     tools: Option<&[Value]>,
     tool_choice: Option<&Value>,
     response_format: Option<&Value>,
@@ -1542,14 +1617,11 @@ pub fn format_muse_glimmer_chat_full(
         }
     }
 
-    let effort = if enable_thinking {
-        match max_thinking_tokens {
-            Some(b) if b > 0 => b.clamp(16, 512).to_string(),
-            _ => "256".to_string(),
-        }
-    } else {
-        "8".to_string()
-    };
+    let effort = muse_glimmer_reasoning_strength(
+        enable_thinking,
+        max_thinking_tokens,
+        reasoning_strength_override,
+    );
     sys_parts.push(format!("Reasoning strength: {}.", effort));
     sys_parts.push(render_mg_valid_recipients(active_tools));
     s.push_str("<|start|>system<|message|>");
@@ -1700,14 +1772,37 @@ pub fn format_chat_messages_full(
     tool_choice: Option<&Value>,
     response_format: Option<&Value>,
 ) -> String {
+    format_chat_messages_ex(
+        kind,
+        messages,
+        enable_thinking,
+        max_thinking_tokens,
+        None,
+        tools,
+        tool_choice,
+        response_format,
+    )
+}
+
+pub fn format_chat_messages_ex(
+    kind: ChatTemplateKind,
+    messages: &[ChatMessage],
+    enable_thinking: bool,
+    max_thinking_tokens: Option<usize>,
+    reasoning_strength_override: Option<u32>,
+    tools: Option<&[Value]>,
+    tool_choice: Option<&Value>,
+    response_format: Option<&Value>,
+) -> String {
     match kind {
         ChatTemplateKind::Qwen35 => {
             format_qwen35_chat_full(messages, enable_thinking, tools, tool_choice, response_format)
         }
-        ChatTemplateKind::MuseGlimmer => format_muse_glimmer_chat_full(
+        ChatTemplateKind::MuseGlimmer => format_muse_glimmer_chat_ex(
             messages,
             enable_thinking,
             max_thinking_tokens,
+            reasoning_strength_override,
             tools,
             tool_choice,
             response_format,
@@ -2136,14 +2231,42 @@ fn handle_chat_completions<B: InferenceBackend>(
         .and_then(|o| o.include_usage)
         .unwrap_or(false);
     let stop_strings = parsed.stop.map(|s| s.into_vec()).unwrap_or_default();
+    let effort_spec = if let Some(ref re) = parsed.reasoning_effort {
+        match parse_reasoning_effort(re) {
+            Some(spec) => Some(spec),
+            None => {
+                write_json_response(
+                    stream,
+                    "400 Bad Request",
+                    &openai_error_body(
+                        format!(
+                            "invalid reasoning_effort '{}'; expected none, minimal, low, medium, high, or xhigh",
+                            re
+                        ),
+                        "invalid_request_error",
+                        Some("reasoning_effort"),
+                        Some("invalid_parameter"),
+                    ),
+                );
+                return;
+            }
+        }
+    } else {
+        None
+    };
     let enable_thinking = parsed
         .enable_thinking
+        .or_else(|| effort_spec.map(|(en, _, _)| en))
         .unwrap_or(app.cfg.default_enable_thinking);
-    let max_thinking_tokens = parsed
-        .max_thinking_tokens
-        .or(parsed.thinking_budget)
+    let explicit_budget = parsed.max_thinking_tokens.or(parsed.thinking_budget);
+    let raw_thinking_tokens = explicit_budget
+        .or_else(|| effort_spec.and_then(|(_, b, _)| b))
         .or(app.cfg.default_max_thinking_tokens)
         .filter(|&n| n > 0);
+    // 本文回答用の予約枠を確保して content="" 事故を防止（明示的 0=無制限はそのまま None）
+    let max_thinking_tokens = clamp_thinking_budget_to_max_tokens(raw_thinking_tokens, max_tokens);
+    // reasoning_effort が明示されている場合はその強度を使用（ただし明示予算のみなら予算から自動算出）
+    let reasoning_strength_override = effort_spec.map(|(_, _, s)| s);
 
     // 1. FIFO 推論スロット取得（待機中もクライアント切断を監視、混雑時は 429 / 503 JSON）
     let t_queue = Instant::now();
@@ -2178,11 +2301,12 @@ fn handle_chat_completions<B: InferenceBackend>(
     };
 
     // 2. チャットテンプレート整形 & トークン化 & 長さバリデーション
-    let formatted = format_chat_messages_full(
+    let formatted = format_chat_messages_ex(
         app.cfg.chat_template,
         &parsed.messages,
         enable_thinking,
         max_thinking_tokens,
+        reasoning_strength_override,
         parsed.tools.as_deref(),
         parsed.tool_choice.as_ref(),
         parsed.response_format.as_ref(),
@@ -3675,10 +3799,79 @@ mod tests {
             content: MessageContent::Text("Solve x+1=2".to_string()),
             ..Default::default()
         }];
-        let p = format_muse_glimmer_chat_with_budget(&msgs, true, Some(128));
-        assert!(p.contains("Reasoning strength: 128."));
-        let p_hi = format_muse_glimmer_chat_with_budget(&msgs, true, Some(1000));
-        assert!(p_hi.contains("Reasoning strength: 512."));
+        let p_min = format_muse_glimmer_chat_with_budget(&msgs, true, Some(512));
+        assert!(p_min.contains("Reasoning strength: 64."));
+        let p_low = format_muse_glimmer_chat_with_budget(&msgs, true, Some(2048));
+        assert!(p_low.contains("Reasoning strength: 128."));
+        let p_med = format_muse_glimmer_chat_with_budget(&msgs, true, Some(4096));
+        assert!(p_med.contains("Reasoning strength: 256."));
+        let p_6k = format_muse_glimmer_chat_with_budget(&msgs, true, Some(6144));
+        assert!(p_6k.contains("Reasoning strength: 256."));
+        let p_hi = format_muse_glimmer_chat_with_budget(&msgs, true, Some(8192));
+        assert!(p_hi.contains("Reasoning strength: 384."));
+        let p_max = format_muse_glimmer_chat_with_budget(&msgs, true, Some(12000));
+        assert!(p_max.contains("Reasoning strength: 512."));
+        let p_off = format_muse_glimmer_chat_with_budget(&msgs, false, Some(4096));
+        assert!(p_off.contains("Reasoning strength: 8."));
+    }
+
+    #[test]
+    fn test_reasoning_effort_mapping_validation_and_soft_winddown_split() {
+        assert_eq!(parse_reasoning_effort("none"), Some((false, None, 8)));
+        assert_eq!(parse_reasoning_effort("low"), Some((true, Some(2048), 128)));
+        assert_eq!(parse_reasoning_effort("medium"), Some((true, Some(4096), 256)));
+        assert_eq!(parse_reasoning_effort("high"), Some((true, Some(6144), 384)));
+        assert_eq!(parse_reasoning_effort("xhigh"), Some((true, Some(8192), 512)));
+        assert_eq!(parse_reasoning_effort("bogus"), None);
+
+        // 本文予約枠付きクランプの検証（content="" 防止）
+        assert_eq!(clamp_thinking_budget_to_max_tokens(Some(6144), 4096), Some(3072));
+        assert_eq!(clamp_thinking_budget_to_max_tokens(Some(6144), 8192), Some(6144));
+        assert_eq!(clamp_thinking_budget_to_max_tokens(Some(6144), 512), Some(384));
+        assert_eq!(clamp_thinking_budget_to_max_tokens(Some(128), 1024), Some(128));
+        assert_eq!(clamp_thinking_budget_to_max_tokens(None, 4096), None);
+        assert_eq!(clamp_thinking_budget_to_max_tokens(Some(0), 4096), None);
+
+        // Soft wind-down 注入文字列が reasoning_content 側へ綺麗に分離され content へ漏れないこと
+        let mut f = ThinkStreamFilter::new_for_template(ThinkMode::Split, ChatTemplateKind::MuseGlimmer);
+        let d1 = f.push(" to=self<|message|>Step 1 analysis.");
+        let d2 = f.push("\n\nThinking budget reached. I will now output only the final answer.<|eom|><|start|>assistant to=user<|message|>");
+        let d3 = f.push("def solve():\n    return 42");
+        let df = f.flush();
+        let reasoning = format!("{}{}{}{}", d1.reasoning, d2.reasoning, d3.reasoning, df.reasoning);
+        let content = format!("{}{}{}{}", d1.content, d2.content, d3.content, df.content);
+        assert!(reasoning.contains("Step 1 analysis."));
+        assert!(reasoning.contains("Thinking budget reached."));
+        assert_eq!(content, "def solve():\n    return 42");
+
+        // HTTP API レベルで reasoning_effort=high / invalid の挙動を検証
+        let cfg = ApiServerConfig {
+            chat_template: ChatTemplateKind::MuseGlimmer,
+            default_enable_thinking: true,
+            default_think_mode: ThinkMode::Split,
+            default_max_thinking_tokens: Some(4096),
+            ..ApiServerConfig::default()
+        };
+        let (addr, _) = spawn_mock_server(cfg, MockBackend::new(vec![" to=user<|message|>OK"], 0));
+        let (ok_code, _, _) = post_json(
+            &addr,
+            "/v1/chat/completions",
+            &json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "reasoning_effort": "high"
+            }),
+        );
+        assert_eq!(ok_code, 200);
+        let (bad_code, _, bad_body) = post_json(
+            &addr,
+            "/v1/chat/completions",
+            &json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "reasoning_effort": "ultra_invalid"
+            }),
+        );
+        assert_eq!(bad_code, 400);
+        assert!(bad_body.contains("invalid reasoning_effort"));
     }
 
     #[test]
